@@ -8,7 +8,7 @@
 ![Rust](https://img.shields.io/badge/Rust-fltk--rs-b7410e?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-555)
 ![Binary](https://img.shields.io/badge/binary-single%20exe-2ea44f)
-![Tests](https://img.shields.io/badge/tests-496%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-511%20passed-brightgreen)
 
 ![NeoNote](docs/screenshots/main.png)
 

@@ -1,5 +1,6 @@
 // 面積図の四角にマウスを乗せた・押したときの、簡単なプレビューの中身（GUI なし）。
 // ファイルは先頭の数行（文字のファイルだけ）、フォルダは中の大きい順の数件。
+#[cfg(test)]
 use super::archive::Entry;
 
 /// プレビューに出す行の上限と、1 行の文字数の上限。
@@ -40,30 +41,34 @@ pub fn text_lines(bytes: &[u8], max_bytes: usize, max_lines: usize, max_cols: us
 }
 
 /// フォルダ `dir`（末尾の `/` は有っても無くても）の直下の項目を、大きい順に (名前, 大きさ, フォルダか)。あわせて中のファイルの総数。
-pub fn dir_children(entries: &[Entry], dir: &str) -> (Vec<(String, u64, bool)>, usize) {
+pub fn dir_children<L: crate::neo::archive::Listing + ?Sized>(entries: &L, dir: &str) -> (Vec<(String, u64, bool)>, usize) {
     let prefix = format!("{}/", dir.trim_end_matches('/'));
-    let mut kids: std::collections::HashMap<&str, (u64, bool)> = std::collections::HashMap::new();
+    let mut kids: std::collections::HashMap<String, (u64, bool)> = std::collections::HashMap::new();
     let mut files = 0;
-    for e in entries {
-        let Some(rest) = e.path.strip_prefix(&prefix) else { continue };
+    entries.visit(&mut |path, is_dir, size, _| {
+        let Some(rest) = path.strip_prefix(&prefix) else { return true };
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
-            continue;
+            return true;
         }
-        if !e.is_dir {
+        if !is_dir {
             files += 1;
         }
         let (name, deeper) = match rest.split_once('/') {
             Some((n, _)) => (n, true),
             None => (rest, false),
         };
-        let k = kids.entry(name).or_insert((0, false));
-        if !e.is_dir {
-            k.0 += e.size;
+        let k = match kids.get_mut(name) {
+            Some(k) => k,
+            None => kids.entry(name.to_string()).or_insert((0, false)),
+        };
+        if !is_dir {
+            k.0 += size;
         }
-        k.1 |= deeper || e.is_dir;
-    }
-    let mut v: Vec<(String, u64, bool)> = kids.into_iter().map(|(n, (s, d))| (n.to_string(), s, d)).collect();
+        k.1 |= deeper || is_dir;
+        true
+    });
+    let mut v: Vec<(String, u64, bool)> = kids.into_iter().map(|(n, (s, d))| (n, s, d)).collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     (v, files)
 }

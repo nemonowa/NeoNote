@@ -1,4 +1,8 @@
 // GUI(fltk) を一切 import しない層。GUI なしでテストできる。
+pub mod fastscan;
+pub mod fxhash;
+pub mod ntfs;
+pub mod scancache;
 pub mod archive;
 pub mod backup;
 pub mod datapack;

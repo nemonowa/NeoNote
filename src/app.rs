@@ -3,6 +3,7 @@
 // 第4段階: ツールバー・右クリックメニュー・Replace / Search / Search In web / Run In CMD・パスのコピー。
 // タブ: 文書ごとの状態は Doc に持ち、Ui は文書の一覧と「いま表示している文書」を持つ。
 // 検索バー（常駐）・タブの並べ替え・セッション復元: 設計書の「検索バー」「タブの並べ替え」「セッション復元」の節を参照。
+use crate::neo::archive::Listing as _;
 use crate::neo::{unsaved, archive, backup, datapack, lineops, textcomp, extfs, ipc, audiometa, book, nbt, nbtedit::{self, Seg}, region, doctext, htmlview, imgmeta, peek, imagefile, pdftext, markdown, code, config, document::{self, Mode}, dropped, encoding::Encoding, eol::{self, Eol}, goto, hex, history::{self, History}, indent, json, mcfunction, mcheader, pathlog, zoom, recent, replace, selection, sheet, viewmode, viewstate};
 use crate::ui::{confirm, menu::{self, Action}, nbttree::NbtTree, peekwin, searchbar::{self, FindCmd, SearchBar}, sidepanel::{self, SidePanel}, skin, tabs::{self, TabCmd, TabInfo}, toolbar, treemap};
 use crate::{dev, log, platform, ui::theme::{self, *}};
@@ -108,7 +109,84 @@ pub fn window_title(path: Option<&Path>, pos: Option<(usize, usize)>, chars: usi
     )
 }
 
+/// 読み込んだ一覧と、読込のスレッドで先に作っておいた 2 つの木（画面のスレッドを止めないため）。
+struct ArchiveLoaded {
+    entries: std::sync::Arc<archive::List>,
+    map: treemap::Node,
+    tree: archive::Node,
+}
+
+/// 一覧の届き方。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchivePhase {
+    /// 読み終えた一覧（ふつう）。
+    Final,
+    /// 前に保存した一覧（すぐ出す。このあと `Refreshed` が来る）。
+    Cached,
+    /// 保存した一覧を最新にした物（出ている一覧と差し替える）。
+    Refreshed,
+}
+
+/// 一覧から 2 つの木を作る（読込のスレッドで）。
+fn build_loaded(list: std::sync::Arc<archive::List>) -> ArchiveLoaded {
+    // 一覧の木を 1 度だけ作り、面積図の木はそこから作る（名前は分け合い、パスを読み直さない）
+    let tree = archive::build_tree(&*list);
+    let map = treemap::from_archive(&tree);
+    ArchiveLoaded { entries: list, map, tree }
+}
+
+/// フォルダを開く（読込のスレッドで）。大きなフォルダは保存しておいた一覧をまず出し、そのあと最新にして差し替える。
+/// 最新にするのは、変更ジャーナル（Windows・NTFS）が使えれば変わったフォルダだけ、使えなければ全体を読み直して。
+fn load_folder(tx: app::Sender<Msg>, id: u64, path: &Path) {
+    use crate::neo::scancache;
+    let cached = scancache::load(path);
+    let journal_before = scancache::journal(path); // 走査の前に控える（走査中の変更は次の回に拾う）
+    let send = |r: Result<ArchiveLoaded, String>, phase: ArchivePhase| {
+        tx.send(Msg::Archive(id, path.to_path_buf(), r, phase));
+        app::awake();
+    };
+    let mut old = None;
+    if let Some(c) = cached {
+        let list = std::sync::Arc::new(c.list);
+        log::info(TAG, &format!("scan cache: {} ({} entries)", log::file_name(&path.to_string_lossy()), list.len()));
+        send(Ok(build_loaded(list.clone())), ArchivePhase::Cached);
+        old = Some((list, c.dir_ids, c.journal));
+    }
+    let t = std::time::Instant::now();
+    // 変更ジャーナルで、変わったフォルダだけ読み直せるか
+    let delta = old.as_ref().and_then(|(list, ids, j)| {
+        let (jid, from) = (*j)?;
+        let (changed, at) = scancache::changed_since(path, jid, from)?;
+        let dirs = scancache::dirs_for_ids(ids, &changed);
+        if dirs.len() > scancache::MAX_CHANGED_DIRS {
+            return None;
+        }
+        log::info(TAG, &format!("scan journal: {} changed folders", dirs.len()));
+        Some((scancache::refresh_dirs(path, &**list, ids, &dirs, true), Some((jid, at))))
+    });
+    let fresh = match delta {
+        Some(d) => Ok(d),
+        None => archive::scan_path(path).map(|s| (s, journal_before)),
+    };
+    let phase = if old.is_some() { ArchivePhase::Refreshed } else { ArchivePhase::Final };
+    match fresh {
+        Ok((scan, journal)) => {
+            log::info(TAG, &format!("scan done in {} ms", t.elapsed().as_millis()));
+            let list = std::sync::Arc::new(archive::List::from_vec(scan.entries));
+            send(Ok(build_loaded(list.clone())), phase);
+            // 次に開く時のために保存する（Arc の中身を渡すので、一覧は写さない）
+            let list = std::sync::Arc::try_unwrap(list).unwrap_or_else(|l| archive::List::from_vec(l.to_vec()));
+            if let Err(e) = scancache::save(path, &scancache::Cached { list, dir_ids: scan.dir_ids, journal }) {
+                log::info(TAG, &format!("scan cache not saved: {e}"));
+            }
+        }
+        Err(e) => send(Err(e), phase),
+    }
+}
+
 enum Msg {
+    /// フォルダの走査の途中経過（文書の id, ここまでの項目数）。
+    ScanProgress(u64, usize),
     /// 読込の結果（文書の id, パス, 結果）。読込中にタブが閉じられていたら捨てる。
     Loaded(u64, PathBuf, Result<(document::Loaded, Eol), String>),
     /// 大きな文書の残りを、少しずつ足す（文書の id）。
@@ -144,7 +222,7 @@ enum Msg {
     /// フォルダ・zip の本文の検索結果（文書の id, 検索した文字列, 一致したファイルのパス）。
     ArchiveContent(u64, String, Vec<String>),
     /// フォルダ・zip の一覧の読込結果（文書の id, パス, 一覧）。
-    Archive(u64, PathBuf, Result<Vec<archive::Entry>, String>),
+    Archive(u64, PathBuf, Result<ArchiveLoaded, String>, ArchivePhase),
     /// 音声の情報とタグの読込結果（文書の id）。
     Audio(u64, Result<AudioData, String>),
     /// 右端の縮小表示で行が選ばれた（0 始まり）。
@@ -173,6 +251,8 @@ struct State {
     path: Option<PathBuf>,
     /// 読込中のパス。成功するまで現在のファイル（path）は変えない。
     loading_path: Option<PathBuf>,
+    /// フォルダの走査中に、ここまでに見つけた項目の数（タイトルに出す）。
+    loading_count: usize,
     /// 保存時に使う文字コード（読込時に判定または指定したもの）。
     encoding: Encoding,
     bom: bool,
@@ -210,6 +290,7 @@ impl Default for State {
         State {
             path: None,
             loading_path: None,
+            loading_count: 0,
             encoding: Encoding::Utf8,
             bom: false,
             hex: false,
@@ -267,7 +348,12 @@ struct Doc {
     doc_text: RefCell<Option<Result<doctext::Text, String>>>,
     doc_busy: Cell<bool>,
     /// フォルダ・zip を開いている文書の一覧（Preview に出す。None はふつうの文書）。
-    archive: RefCell<Option<Vec<archive::Entry>>>,
+    /// 一覧（詰めた形。複製せずに読込のスレッド・検索のスレッドと分け合う）。
+    archive: RefCell<Option<std::sync::Arc<archive::List>>>,
+    /// 面積図の木（一覧から 1 度だけ作り、右パネルとメインの面積図で共有する）。鍵は一覧の番号（`List::id`）。
+    map_tree: RefCell<Option<(u64, Rc<treemap::Node>)>>,
+    /// 一覧の木（Preview の開閉できる木）。鍵は `map_tree` と同じ。
+    arch_tree: RefCell<Option<(u64, Rc<archive::Node>)>>,
     /// 名前の一覧を編集している文書が、編集前の並びとして持つ一覧。
     arch_old: RefCell<Vec<archive::Entry>>,
     /// 音声の Preview 用の情報とタグ（None は未取得か取得中）。
@@ -703,6 +789,8 @@ impl Ui {
             doc_text: RefCell::new(None),
             doc_busy: Cell::new(false),
             archive: RefCell::new(None),
+            map_tree: RefCell::new(None),
+            arch_tree: RefCell::new(None),
             arch_old: RefCell::new(Vec::new()),
             audio: RefCell::new(None),
             audio_busy: Cell::new(false),
@@ -985,7 +1073,12 @@ impl Ui {
         let pos = self.cursor_pos();
         let st = d.st.borrow();
         let title = if st.loading {
-            format!("{} {}", crate::lang::tr("読み込み中...", "Loading..."), st.loading_path.as_deref().map(|p| log::file_name(&p.to_string_lossy()).to_string()).unwrap_or_default())
+            let name = st.loading_path.as_deref().map(|p| log::file_name(&p.to_string_lossy()).to_string()).unwrap_or_default();
+            if st.loading_count > 0 {
+                format!("{} {name} ({})", crate::lang::tr("読み込み中...", "Loading..."), group_digits(st.loading_count))
+            } else {
+                format!("{} {name}", crate::lang::tr("読み込み中...", "Loading..."))
+            }
         } else {
             window_title(st.path.clone().or(st.meta_of.as_deref().map(meta_label)).or(st.arch_of.as_deref().map(arch_label)).or(st.chunk_of.as_ref().map(chunk_label)).as_deref(), pos, st.chars, &encoding_label(&st), if st.hex { "" } else { st.eol.label() }, st.dirty)
         };
@@ -1153,6 +1246,7 @@ impl Ui {
             let mut st = d.st.borrow_mut();
             st.loading = true;
             st.loading_path = Some(path.clone());
+            st.loading_count = 0;
         }
         if self.is_active(d) {
             self.refresh_title();
@@ -1179,14 +1273,39 @@ impl Ui {
                 });
                 tx.send(Msg::Loaded(id, path, with_eol(result)));
             } else if as_archive {
-                match archive::list_path(&path) {
-                    Ok(v) => tx.send(Msg::Archive(id, path, Ok(v))),
-                    Err(e) if path.is_dir() => tx.send(Msg::Archive(id, path, Err(e))),
-                    Err(_) => {
-                        let result = document::load(&path, forced);
-                        tx.send(Msg::Loaded(id, path, with_eol(result)))
-                    }
-                };
+                // フォルダの走査は長くかかる（ドライブ全体なら数分）ので、見つけた項目の数を 0.25 秒ごとに知らせる
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                if path.is_dir() {
+                    let done = done.clone();
+                    thread::spawn(move || {
+                        use std::sync::atomic::Ordering;
+                        let mut last = usize::MAX;
+                        while !done.load(Ordering::Relaxed) {
+                            thread::sleep(std::time::Duration::from_millis(250));
+                            let n = archive::SCAN_COUNT.load(Ordering::Relaxed);
+                            if n != last && !done.load(Ordering::Relaxed) {
+                                last = n;
+                                tx.send(Msg::ScanProgress(id, n));
+                                app::awake();
+                            }
+                        }
+                    });
+                }
+                if path.is_dir() {
+                    load_folder(tx, id, &path);
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let listed = archive::list_path(&path);
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    match listed {
+                        // 一覧を詰めた形にして（ふつうの形はすぐ捨てる）、2 つの木をここ（読込のスレッド）で作る。数百万項目でも、画面は止まらない
+                        Ok(v) => tx.send(Msg::Archive(id, path, Ok(build_loaded(std::sync::Arc::new(archive::List::from_vec(v)))), ArchivePhase::Final)),
+                        Err(_) => {
+                            let result = document::load(&path, forced);
+                            tx.send(Msg::Loaded(id, path, with_eol(result)))
+                        }
+                    };
+                }
             } else {
                 let result = document::load(&path, forced);
                 tx.send(Msg::Loaded(id, path, with_eol(result)));
@@ -1681,13 +1800,33 @@ impl Ui {
     }
 
     /// フォルダ・zip の一覧が読めた。本文は空のまま、Preview（階層ツリー）で見せる。
-    fn on_archive(&self, id: u64, path: PathBuf, result: Result<Vec<archive::Entry>, String>) {
+    fn on_scan_progress(&self, id: u64, n: usize) {
         let Some(d) = self.find(id) else { return };
+        {
+            let mut st = d.st.borrow_mut();
+            if !st.loading {
+                return;
+            }
+            st.loading_count = n;
+        }
+        self.refresh_title_if_active(&d);
+    }
+
+    fn on_archive(&self, id: u64, path: PathBuf, result: Result<ArchiveLoaded, String>, phase: ArchivePhase) {
+        let Some(d) = self.find(id) else { return };
+        if phase == ArchivePhase::Refreshed {
+            self.on_archive_refreshed(&d, &path, result);
+            return;
+        }
         match result {
-            Ok(entries) => {
-                log::info(TAG, &format!("archive: {} ({} entries)", log::file_name(&path.to_string_lossy()), entries.len()));
+            Ok(ArchiveLoaded { entries, map, tree }) => {
+                let skipped = if path.is_dir() { archive::SCAN_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+                log::info(TAG, &format!("archive: {} ({} entries, {skipped} skipped, {} KiB)", log::file_name(&path.to_string_lossy()), entries.len(), entries.heap_bytes() / 1024));
                 self.set_text_quiet(&d, "");
+                let key = entries.id();
                 *d.archive.borrow_mut() = Some(entries);
+                *d.map_tree.borrow_mut() = Some((key, Rc::new(map)));
+                *d.arch_tree.borrow_mut() = Some((key, Rc::new(tree)));
                 *self.arch_content.borrow_mut() = None; // 一覧が変わったので、本文の検索結果は捨てる
                 // 開いた時に一度だけ、Alt と同じ左右の欄を開く（面積図があることに気づけるように）。固定中はそのまま。Alt で閉じる
                 if self.is_active(&d) && !self.side_pinned.get() && !self.alt_open.get() {
@@ -1699,6 +1838,7 @@ impl Ui {
                     let mut st = d.st.borrow_mut();
                     st.loading = false;
                     st.loading_path = None;
+                    st.loading_count = 0;
                     st.dirty = false;
                     st.path = Some(path.clone());
                     st.hex = false;
@@ -1711,6 +1851,12 @@ impl Ui {
                 self.remember_recent(path);
                 self.refresh_tabs();
                 self.set_preview_for(&d, true);
+                if phase == ArchivePhase::Cached && self.is_active(&d) {
+                    self.flash(crate::lang::tr("前回の一覧を表示しています。最新にしています…", "Showing the last listing. Updating…"));
+                } else if skipped > 0 && self.is_active(&d) {
+                    // 権限の無いフォルダ（ドライブ全体を開いた時など）は飛ばしたことを知らせる
+                    self.flash(&if crate::lang::is_en() { format!("Skipped {skipped} unreadable folders or items") } else { format!("読めないフォルダ・項目を {skipped} 件飛ばしました") });
+                }
                 self.refresh_title_if_active(&d);
                 if self.is_active(&d) {
                     // 一覧の本文は空で、空のタブと見分けが付かないので、右パネル（面積図）を必ず作り直す
@@ -1735,6 +1881,43 @@ impl Ui {
             }
         }
         self.refresh_title();
+    }
+
+    /// 保存しておいた一覧を出した後に、最新の一覧が届いた: 同じフォルダを出しているなら、開き方を保ったまま差し替える。
+    fn on_archive_refreshed(&self, d: &Rc<Doc>, path: &Path, result: Result<ArchiveLoaded, String>) {
+        let showing = {
+            let st = d.st.borrow();
+            !st.loading && st.path.as_deref() == Some(path)
+        } && d.archive.borrow().is_some();
+        if !showing {
+            return; // その間に別のファイルを開いた・閉じた
+        }
+        match result {
+            Ok(ArchiveLoaded { entries, map, tree }) => {
+                log::info(TAG, &format!("archive refreshed: {} ({} entries)", log::file_name(&path.to_string_lossy()), entries.len()));
+                if self.is_active(d) && self.nbt_tree.tree.visible() && d.preview.get() {
+                    *d.tree_open.borrow_mut() = Some(self.nbt_tree.open_paths()); // 開いていたフォルダはそのまま
+                }
+                let n = entries.len();
+                let key = entries.id();
+                *d.archive.borrow_mut() = Some(entries);
+                *d.map_tree.borrow_mut() = Some((key, Rc::new(map)));
+                *d.arch_tree.borrow_mut() = Some((key, Rc::new(tree)));
+                *self.arch_content.borrow_mut() = None;
+                if self.is_active(d) {
+                    self.apply_view(d); // 一覧の木・面積図・Preview を、新しい一覧で作り直す
+                    self.side_key.set((0, -1, false, 0));
+                    self.refresh_side();
+                    self.flash(&if crate::lang::is_en() { format!("Updated to the latest listing ({} items)", group_digits(n)) } else { format!("一覧を最新にしました（{} 項目）", group_digits(n)) });
+                }
+            }
+            Err(e) => {
+                log::error(TAG, &format!("一覧を最新にできませんでした: {}", e.replace('\n', " / ")));
+                if self.is_active(d) {
+                    self.flash(crate::lang::tr("一覧を最新にできませんでした（前回の一覧のままです）", "Could not update the listing (showing the last one)"));
+                }
+            }
+        }
     }
 
     fn refresh_title_if_active(&self, d: &Doc) {
@@ -1960,7 +2143,7 @@ impl Ui {
             self.flash(crate::lang::tr("tar・gz は一覧を見るだけです（名前の変更は zip とフォルダだけ）", "tar / gz files can only be listed (renaming works for zip and folders only)"));
             return;
         }
-        let Some(entries) = d.archive.borrow().clone() else { return };
+        let Some(entries) = d.archive.borrow().as_ref().map(|l| l.to_vec()) else { return };
         let existing = self.docs.borrow().iter().find(|x| x.st.borrow().arch_of.as_deref() == Some(root.as_path())).map(|x| x.id);
         if let Some(id) = existing {
             self.activate(id);
@@ -1992,7 +2175,7 @@ impl Ui {
                     .cloned()
                     .collect();
                 for v in viewers {
-                    *v.archive.borrow_mut() = Some(fresh.clone());
+                    *v.archive.borrow_mut() = Some(std::sync::Arc::new(archive::List::from_vec(fresh.clone())));
                     *self.arch_content.borrow_mut() = None; // 名前が変わったので、本文の検索結果は捨てる
                     if v.preview.get() && self.is_active(&v) {
                         self.render_preview(&v);
@@ -2441,7 +2624,11 @@ impl Ui {
         let d = self.doc();
         let entries = d.archive.borrow();
         let prefix = format!("{rel}/");
-        let is_dir = entries.as_ref()?.iter().any(|e| (e.is_dir && e.path.trim_end_matches('/') == rel) || e.path.starts_with(&prefix));
+        let mut is_dir = false;
+        entries.as_ref()?.visit(&mut |p, d, _, _| {
+            is_dir = (d && p.trim_end_matches('/') == rel) || p.starts_with(&prefix);
+            !is_dir
+        });
         Some((rel, is_dir))
     }
 
@@ -2481,9 +2668,16 @@ impl Ui {
         let Some(root) = d.st.borrow().path.clone() else { return };
         let entries = d.archive.borrow();
         let Some(entries) = entries.as_ref() else { return };
+        let entries: &archive::List = entries;
         let rel = rel.trim_end_matches('/').to_string();
         let under = format!("{rel}/");
-        let size: u64 = entries.iter().filter(|e| !e.is_dir && (e.path == rel || e.path.starts_with(&under))).map(|e| e.size).sum();
+        let mut size: u64 = 0;
+        entries.visit(&mut |p, d, s, _| {
+            if !d && (p == rel || p.starts_with(&under)) {
+                size += s;
+            }
+            true
+        });
         let title = format!("{}  {}", rel, archive::human_size(size));
         let (mx, my) = app::get_mouse();
         let lines = |l: Vec<String>| peekwin::Content::Lines { title: title.clone(), lines: l };
@@ -2546,7 +2740,7 @@ impl Ui {
     fn side_menu(self: &Rc<Self>, rel: &str, is_dir: bool) {
         let d = self.doc();
         let Some(root) = d.st.borrow().path.clone() else { return };
-        let Some(old) = d.archive.borrow().clone() else { return };
+        let Some(list) = d.archive.borrow().clone() else { return };
         let in_folder = root.is_dir();
         let in_ext = !in_folder && archive::image_kind(&root).is_some(); // ext・ISO（読み取り専用）
         let full = rel.split('/').fold(root.clone(), |p, c| p.join(c));
@@ -2580,7 +2774,8 @@ impl Ui {
                 }
                 let parent = rel.rsplit_once('/').map(|(p, _)| format!("{p}/")).unwrap_or_default();
                 let to = format!("{parent}{new_name}");
-                // フォルダなら、その下の項目も前の部分を付け替える
+                // フォルダなら、その下の項目も前の部分を付け替える（ふつうの形に戻すのは、名前を変える時だけ）
+                let old = list.to_vec();
                 let new: Vec<String> = old
                     .iter()
                     .map(|e| {
@@ -2625,13 +2820,14 @@ impl Ui {
         let Some(p) = path else { return };
         let entries = d.archive.borrow();
         let Some(v) = entries.as_deref() else { return };
-        let packed = archive::is_zip_path(&p) || v.iter().any(|e| e.packed.is_some());
+        let packed = archive::second_size_label(&p, v); // 2 つ目の大きさ（zip は圧縮後・フォルダはディスク上）
         let find = self.last_search.borrow().clone(); // 検索中なら、名前か本文が一致する項目だけに絞る
         let content = match self.arch_content.borrow().as_ref() {
             Some((id, needle, set)) if *id == d.id && needle == find.trim() => set.clone(),
             _ => Default::default(),
         };
-        self.nbt_tree.show_archive(log::file_name(&p.to_string_lossy()), v, packed, d.tree_open.borrow().as_ref(), &find, &content);
+        let Some(root) = Self::arch_tree_of(d) else { return };
+        self.nbt_tree.show_archive(log::file_name(&p.to_string_lossy()), v, root, packed, d.tree_open.borrow().as_ref(), &find, &content);
     }
 
     /// 木での編集: 本文の SNBT を読み、`f` で書き換えて、本文を置き換える（元に戻すで 1 回で戻る）。
@@ -2865,9 +3061,50 @@ impl Ui {
         }))
     }
 
+    /// 文書の一覧から作った面積図の木。一覧が変わっていなければ前に作った物を返す（数百万項目でも、作るのは 1 回）。
+    fn map_tree_of(d: &Doc) -> Option<Rc<treemap::Node>> {
+        let arch = d.archive.borrow();
+        let Some(v) = arch.as_deref() else {
+            *d.map_tree.borrow_mut() = None;
+            return None;
+        };
+        let key = v.id();
+        let cache = d.map_tree.borrow_mut();
+        match cache.as_ref() {
+            Some((k, t)) if *k == key => Some(t.clone()),
+            _ => {
+                drop(arch);
+                drop(cache);
+                // 一覧の木（無ければ作る）から作る
+                let t = Rc::new(treemap::from_archive(&*Self::arch_tree_of(d)?));
+                *d.map_tree.borrow_mut() = Some((key, t.clone()));
+                Some(t)
+            }
+        }
+    }
+
+    /// 文書の一覧から作った、Preview の木（`map_tree_of` と同じく、一覧が変わった時だけ作る）。
+    fn arch_tree_of(d: &Doc) -> Option<Rc<archive::Node>> {
+        let arch = d.archive.borrow();
+        let Some(v) = arch.as_deref() else {
+            *d.arch_tree.borrow_mut() = None;
+            return None;
+        };
+        let key = v.id();
+        let mut cache = d.arch_tree.borrow_mut();
+        match cache.as_ref() {
+            Some((k, t)) if *k == key => Some(t.clone()),
+            _ => {
+                let t = Rc::new(archive::build_tree(v));
+                *cache = Some((key, t.clone()));
+                Some(t)
+            }
+        }
+    }
+
     /// メインの面積図に、文書の木を渡す。
     fn feed_map_main(&self, d: &Rc<Doc>) {
-        let tree = d.archive.borrow().as_deref().map(treemap::build);
+        let tree = Self::map_tree_of(d);
         let root = d.st.borrow().path.clone();
         let mut st = self.map_main.state.borrow_mut();
         st.set_tree(tree);
@@ -2973,7 +3210,7 @@ impl Ui {
         let max_w = (self.editor.w().max(self.win.w() - 20) - 30).max(100); // 隠れている部品の幅は当てにならないので、編集領域・ウィンドウの幅から決める
         let html = if kind == viewmode::Kind::Archive {
             match (d.archive.borrow().as_ref(), path.as_deref()) {
-                (Some(v), Some(p)) => archive::to_html(log::file_name(&p.to_string_lossy()), v, archive::is_zip_path(p) || v.iter().any(|e| e.packed.is_some()), &bg, &fg, &hex(color_subtext())),
+                (Some(v), Some(p)) => archive::to_html(log::file_name(&p.to_string_lossy()), &**v, archive::second_size_label(p, &**v), &bg, &fg, &hex(color_subtext())),
                 _ => pdftext::message_html("", &bg, &fg),
             }
         } else if kind == viewmode::Kind::Audio {
@@ -4238,7 +4475,7 @@ impl Ui {
             if cancel() {
                 return;
             }
-            let hits = archive::search_contents(&root, &entries, &needle, &cancel);
+            let hits = archive::search_contents(&root, &*entries, &needle, &cancel);
             if !cancel() {
                 tx.send(Msg::ArchiveContent(id, needle, hits));
                 app::awake();
@@ -5421,7 +5658,7 @@ impl Ui {
                 rows.push((crate::lang::tr("選択", "Selected").into(), if crate::lang::is_en() { format!("{} chars, {} words", document::char_count(&s), document::word_count(&s)) } else { format!("{} 文字、{} 単語", document::char_count(&s), document::word_count(&s)) }));
             }
         }
-        let tree = d.archive.borrow().as_deref().map(treemap::build);
+        let tree = Self::map_tree_of(&d);
         let (lines, truncated) = if hex || tree.is_some() { (Vec::new(), false) } else { sidepanel::runs_of(&text) };
         // 面積図の四角の中のプレビュー（拡大したときだけ読む）。フォルダだけ。zip・tar・ディスクイメージの中は、押したときだけ読む（side_peek）。
         let folder_root = if tree.is_some() { d.st.borrow().path.clone().filter(|p| p.is_dir()) } else { None };
@@ -6553,10 +6790,16 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         let u = Rc::clone(&ui);
         let mut tree = nbt_tree.tree.clone();
         let u2 = Rc::clone(&ui);
-        tree.set_callback(move |t| {
-            if t.callback_reason() == fltk::tree::TreeReason::Selected {
-                u2.tree_picked();
+        let nt = nbt_tree.clone();
+        tree.set_callback(move |t| match t.callback_reason() {
+            fltk::tree::TreeReason::Selected => u2.tree_picked(),
+            // 一覧の木は、開いたフォルダの中をその時に並べる（何百万項目でも軽く保つ）
+            fltk::tree::TreeReason::Opened => {
+                if let Some(it) = t.callback_item() {
+                    nt.expand(&it);
+                }
             }
+            _ => {}
         });
         tree.handle(move |t, ev| match ev {
             // 一覧（フォルダ・zip）の木: 右クリックで右パネルと同じメニュー、ファイルのダブルクリックで開く
@@ -6713,7 +6956,8 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
                 Msg::PdfText(id, r) => ui.on_pdf_text(id, r),
                 Msg::Book(id, r) => ui.on_book(id, r),
                 Msg::DocText(id, r) => ui.on_doc_text(id, r),
-                Msg::Archive(id, path, r) => ui.on_archive(id, path, r),
+                Msg::Archive(id, path, r, phase) => ui.on_archive(id, path, r, phase),
+                Msg::ScanProgress(id, n) => ui.on_scan_progress(id, n),
                 Msg::ArchiveContent(id, needle, paths) => ui.on_archive_content(id, needle, paths),
                 Msg::ImageFetched(r) => ui.on_image_fetched(r),
                 Msg::Audio(id, r) => ui.on_audio(id, r),
@@ -6755,4 +6999,17 @@ mod progressive_tests {
         assert_eq!(split_at_line(t, 99), t.len());
         assert_eq!(split_at_line("あい\nう", 1), "あい\n".len()); // 文字の途中から探しても、改行の直後で切る
     }
+}
+
+/// 3 桁ごとに `,` を入れる（1234567 → 1,234,567）。
+fn group_digits(n: usize) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, ch) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }

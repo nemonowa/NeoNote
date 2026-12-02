@@ -7,7 +7,11 @@ use std::collections::HashSet;
 use crate::neo::{extfs, isofs, tarlist};
 use std::path::{Path, PathBuf};
 
-pub const MAX_ENTRIES: usize = 50_000;
+/// 一覧にする項目の上限。WizTree のように数百万件のフォルダも開けるようにする（1 件あたり 100 バイト前後なので、上限でも数百 MB）。
+/// 木（`build_tree`）・面積図（`treemap::build`）は件数に比例する時間で作り、一覧の木は開いたフォルダだけを並べる。
+pub const MAX_ENTRIES: usize = 5_000_000;
+/// Preview（HelpView の HTML）に出す行の上限。HelpView は全行を一度に組むので、これを超えた分は省く（木・面積図では全て見られる）。
+pub const MAX_HTML_ROWS: usize = 5_000;
 pub const MAX_ZIP: u64 = 1 << 30; // 1 GiB。丸ごとメモリに載せるので上限を置く
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +22,354 @@ pub struct Entry {
     pub size: u64,
     /// zip の圧縮後サイズ（フォルダ・zip 以外は None）。
     pub packed: Option<u64>,
+}
+
+/// 一覧を 1 件ずつ読む口。`Vec<Entry>`（作ったばかりの一覧）と `List`（文書が持つ、詰めた一覧）の両方で、木づくりや検索を同じに書く。
+pub trait Listing {
+    /// 項目を順に `f(パス, フォルダか, 大きさ, 圧縮後の大きさ)` へ渡す。`f` が false を返したら止める。
+    fn visit(&self, f: &mut dyn FnMut(&str, bool, u64, Option<u64>) -> bool);
+    fn count(&self) -> usize;
+    /// フォルダでない項目の数。
+    fn file_count(&self) -> usize {
+        let mut n = 0;
+        self.visit(&mut |_, d, _, _| {
+            n += usize::from(!d);
+            true
+        });
+        n
+    }
+    /// パスが昇順で重ならず、`//` や先頭の `/` も無いか（走査の結果はそう。木づくりを速くできる）。
+    fn sorted_unique(&self) -> bool {
+        let mut prev = String::new();
+        let mut first = true;
+        let mut ok = true;
+        self.visit(&mut |p, _, _, _| {
+            if p.contains("//") || p.starts_with('/') || (!first && p <= prev.as_str()) {
+                ok = false;
+                return false;
+            }
+            first = false;
+            prev.clear();
+            prev.push_str(p);
+            true
+        });
+        ok
+    }
+}
+
+impl Listing for [Entry] {
+    fn visit(&self, f: &mut dyn FnMut(&str, bool, u64, Option<u64>) -> bool) {
+        for e in self {
+            if !f(&e.path, e.is_dir, e.size, e.packed) {
+                break;
+            }
+        }
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<const N: usize> Listing for [Entry; N] {
+    fn visit(&self, f: &mut dyn FnMut(&str, bool, u64, Option<u64>) -> bool) {
+        self.as_slice().visit(f)
+    }
+    fn count(&self) -> usize {
+        N
+    }
+}
+
+impl Listing for Vec<Entry> {
+    fn visit(&self, f: &mut dyn FnMut(&str, bool, u64, Option<u64>) -> bool) {
+        self.as_slice().visit(f)
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+}
+
+/// 詰めた一覧（文書が持つ形）。パスは「前の行と同じ先頭の長さ + 違う所」だけを 1 本のバイト列に並べる（前方一致の圧縮）。
+/// ドライブ全体のように、隣り合うパスの先頭がほとんど同じ一覧では、`Vec<Entry>` の 1/4 ほどのメモリで済む。
+/// 16 件ごとに先頭から全部を書いた行を置き、何件目でもすぐ取り出せる（`get`）。
+pub struct List {
+    blob: Vec<u8>,
+    /// 16 件ごとの、`blob` の中の位置。
+    restarts: Vec<usize>,
+    sizes: Vec<u64>,
+    /// フォルダかの印（1 ビットずつ）。
+    dirs: Vec<u64>,
+    /// 圧縮後の大きさ（zip だけ。無い項目は u64::MAX）。どの項目にも無ければ None。
+    packed: Option<Vec<u64>>,
+    files: usize,
+    sorted_unique: bool,
+    id: u64,
+}
+
+const RESTART: usize = 16;
+
+fn put_varint(out: &mut Vec<u8>, mut v: usize) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// `get_varint` の、範囲を確かめる版（保存した物を読む時）。
+fn try_varint(b: &[u8], i: &mut usize) -> Option<usize> {
+    let mut v = 0usize;
+    let mut shift = 0;
+    loop {
+        let x = *b.get(*i)?;
+        *i += 1;
+        if shift > 56 {
+            return None;
+        }
+        v |= ((x & 0x7F) as usize) << shift;
+        if x & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+fn get_varint(b: &[u8], i: &mut usize) -> usize {
+    let mut v = 0usize;
+    let mut shift = 0;
+    loop {
+        let x = b[*i];
+        *i += 1;
+        v |= ((x & 0x7F) as usize) << shift;
+        if x & 0x80 == 0 {
+            return v;
+        }
+        shift += 7;
+    }
+}
+
+impl List {
+    pub fn from_vec(v: Vec<Entry>) -> List {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sorted_unique = v.sorted_unique();
+        let mut blob = Vec::new();
+        let mut restarts = Vec::with_capacity(v.len() / RESTART + 1);
+        let mut sizes = Vec::with_capacity(v.len());
+        let mut dirs = vec![0u64; v.len().div_ceil(64)];
+        let any_packed = v.iter().any(|e| e.packed.is_some());
+        let mut packed = any_packed.then(|| Vec::with_capacity(v.len()));
+        let mut files = 0;
+        let mut prev: &str = "";
+        for (i, e) in v.iter().enumerate() {
+            let shared = if i % RESTART == 0 {
+                restarts.push(blob.len());
+                0
+            } else {
+                // 同じ先頭の長さ（文字の途中で切らない）
+                let mut n = prev.bytes().zip(e.path.bytes()).take_while(|(a, b)| a == b).count();
+                while !e.path.is_char_boundary(n) {
+                    n -= 1;
+                }
+                n
+            };
+            put_varint(&mut blob, shared);
+            put_varint(&mut blob, e.path.len() - shared);
+            blob.extend_from_slice(&e.path.as_bytes()[shared..]);
+            sizes.push(e.size);
+            if e.is_dir {
+                dirs[i / 64] |= 1 << (i % 64);
+            } else {
+                files += 1;
+            }
+            if let Some(p) = packed.as_mut() {
+                p.push(e.packed.unwrap_or(u64::MAX));
+            }
+            prev = &e.path;
+        }
+        blob.shrink_to_fit();
+        List { blob, restarts, sizes, dirs, packed, files, sorted_unique, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// 一覧ごとに違う番号（作り直したら変わる）。木を作り直すかの判断に使う。
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn len(&self) -> usize {
+        self.sizes.len()
+    }
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.sizes.is_empty()
+    }
+    #[cfg(test)]
+    pub fn has_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+    /// 詰めた中身のバイト数（おおよそのメモリ）。
+    pub fn heap_bytes(&self) -> usize {
+        self.blob.capacity() + self.restarts.capacity() * 8 + self.sizes.capacity() * 8 + self.dirs.capacity() * 8 + self.packed.as_ref().map_or(0, |p| p.capacity() * 8)
+    }
+
+    fn is_dir_at(&self, i: usize) -> bool {
+        self.dirs[i / 64] >> (i % 64) & 1 != 0
+    }
+    fn packed_at(&self, i: usize) -> Option<u64> {
+        self.packed.as_ref().and_then(|p| (p[i] != u64::MAX).then_some(p[i]))
+    }
+
+    /// `from` 件目から順に読む（`from` は 16 の倍数）。
+    fn visit_from(&self, from: usize, f: &mut dyn FnMut(usize, &str) -> bool) {
+        let mut buf = String::new();
+        let Some(&start) = self.restarts.get(from / RESTART) else { return };
+        let mut pos = start;
+        for i in from..self.len() {
+            let shared = get_varint(&self.blob, &mut pos);
+            let n = get_varint(&self.blob, &mut pos);
+            buf.truncate(shared);
+            // 書いた時に文字の切れ目で分けているので、ここは必ず UTF-8
+            buf.push_str(std::str::from_utf8(&self.blob[pos..pos + n]).unwrap_or(""));
+            pos += n;
+            if !f(i, &buf) {
+                return;
+            }
+        }
+    }
+
+    /// `i` 件目（16 件ごとの区切りから読むので、何件目でもすぐ）。
+    #[cfg(test)]
+    pub fn get(&self, i: usize) -> Option<Entry> {
+        if i >= self.len() {
+            return None;
+        }
+        let mut out = None;
+        self.visit_from(i / RESTART * RESTART, &mut |k, p| {
+            if k == i {
+                out = Some(Entry { path: p.to_string(), is_dir: self.is_dir_at(k), size: self.sizes[k], packed: self.packed_at(k) });
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// 保存の形（`read_from` で戻す）。数字は全て little-endian。
+    pub fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let u64s = |w: &mut dyn std::io::Write, v: &[u64]| -> std::io::Result<()> {
+            w.write_all(&(v.len() as u64).to_le_bytes())?;
+            for x in v {
+                w.write_all(&x.to_le_bytes())?;
+            }
+            Ok(())
+        };
+        w.write_all(&(self.blob.len() as u64).to_le_bytes())?;
+        w.write_all(&self.blob)?;
+        u64s(w, &self.restarts.iter().map(|&x| x as u64).collect::<Vec<_>>())?;
+        u64s(w, &self.sizes)?;
+        u64s(w, &self.dirs)?;
+        match &self.packed {
+            Some(p) => {
+                w.write_all(&[1])?;
+                u64s(w, p)?;
+            }
+            None => w.write_all(&[0])?,
+        }
+        w.write_all(&(self.files as u64).to_le_bytes())?;
+        w.write_all(&[self.sorted_unique as u8])
+    }
+
+    /// `write_to` で書いた物を読む。壊れていれば None（中身の整合も確かめる）。
+    pub fn read_from(r: &mut dyn std::io::Read) -> Option<List> {
+        fn u64_(r: &mut dyn std::io::Read) -> Option<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        }
+        fn u64s(r: &mut dyn std::io::Read) -> Option<Vec<u64>> {
+            let n = u64_(r)? as usize;
+            if n > MAX_ENTRIES * 2 {
+                return None;
+            }
+            let mut raw = vec![0u8; n * 8];
+            r.read_exact(&mut raw).ok()?;
+            Some(raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+        }
+        let n = u64_(r)? as usize;
+        if n > (MAX_ENTRIES << 12) {
+            return None;
+        }
+        let mut blob = vec![0u8; n];
+        r.read_exact(&mut blob).ok()?;
+        let restarts: Vec<usize> = u64s(r)?.into_iter().map(|x| x as usize).collect();
+        let sizes = u64s(r)?;
+        let dirs = u64s(r)?;
+        let mut flag = [0u8; 1];
+        r.read_exact(&mut flag).ok()?;
+        let packed = if flag[0] == 1 { Some(u64s(r)?) } else { None };
+        let files = u64_(r)? as usize;
+        r.read_exact(&mut flag).ok()?;
+        let len = sizes.len();
+        if restarts.len() != len.div_ceil(RESTART) || dirs.len() != len.div_ceil(64) || packed.as_ref().is_some_and(|p| p.len() != len) || restarts.iter().any(|&x| x > blob.len()) {
+            return None;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+        let l = List { blob, restarts, sizes, dirs, packed, files, sorted_unique: flag[0] == 1, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+        // 中身を一度たどって、壊れていない（数字が範囲の中・共通の長さが文字の切れ目・UTF-8）ことを確かめる。
+        // 壊れた物をそのまま使うと、読む時に文字の途中で切ってしまう
+        let mut ok = true;
+        let mut pos = 0usize;
+        let mut buf = String::new();
+        for i in 0..len {
+            if i % RESTART == 0 && l.restarts[i / RESTART] != pos {
+                ok = false;
+                break;
+            }
+            let Some(shared) = try_varint(&l.blob, &mut pos) else {
+                ok = false;
+                break;
+            };
+            let Some(n) = try_varint(&l.blob, &mut pos) else {
+                ok = false;
+                break;
+            };
+            if (i % RESTART == 0 && shared != 0) || shared > buf.len() || !buf.is_char_boundary(shared) || pos + n > l.blob.len() {
+                ok = false;
+                break;
+            }
+            let Ok(tail) = std::str::from_utf8(&l.blob[pos..pos + n]) else {
+                ok = false;
+                break;
+            };
+            buf.truncate(shared);
+            buf.push_str(tail);
+            pos += n;
+        }
+        (ok && pos == l.blob.len()).then_some(l)
+    }
+
+    /// ふつうの `Vec<Entry>` に戻す（名前の変更など、全部を手元に置いて書き換える時）。
+    pub fn to_vec(&self) -> Vec<Entry> {
+        let mut v = Vec::with_capacity(self.len());
+        self.visit(&mut |p, d, s, pk| {
+            v.push(Entry { path: p.to_string(), is_dir: d, size: s, packed: pk });
+            true
+        });
+        v
+    }
+}
+
+impl Listing for List {
+    fn visit(&self, f: &mut dyn FnMut(&str, bool, u64, Option<u64>) -> bool) {
+        self.visit_from(0, &mut |i, p| f(p, self.is_dir_at(i), self.sizes[i], self.packed_at(i)));
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn file_count(&self) -> usize {
+        self.files
+    }
+    fn sorted_unique(&self) -> bool {
+        self.sorted_unique
+    }
 }
 
 /// zip として一覧で開くか。拡張子が zip か、中身が zip（jar・skill・mcpack・apk など、拡張子の違う zip）。
@@ -53,6 +405,8 @@ pub fn is_archive_path(p: &Path) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
     Ext,
+    /// NTFS のディスクイメージ（MFT を読む。圧縮・暗号化されたファイルの中身は読めない）。
+    Ntfs,
     Iso,
     ThumbCache,
     /// アイコン（.ico・.cur・.icns）。大きさごとの画像を並べる。
@@ -69,6 +423,8 @@ pub enum ImageKind {
 pub fn image_kind(p: &Path) -> Option<ImageKind> {
     if extfs::is_ext_path(p) {
         Some(ImageKind::Ext)
+    } else if super::ntfs::is_ntfs_path(p) {
+        Some(ImageKind::Ntfs)
     } else if isofs::is_iso_path(p) {
         Some(ImageKind::Iso)
     } else if super::thumbcache::is_thumbcache_path(p) {
@@ -90,6 +446,7 @@ pub fn image_kind(p: &Path) -> Option<ImageKind> {
 pub fn image_read(p: &Path, kind: ImageKind, path: &str, max: u64) -> Result<Vec<u8>, String> {
     match kind {
         ImageKind::Ext => extfs::read_path(p, path, max),
+        ImageKind::Ntfs => super::ntfs::read_path(p, path, max),
         ImageKind::Iso => isofs::read_path(p, path, max),
         ImageKind::ThumbCache => super::thumbcache::read_path(p, path, max),
         ImageKind::Icon => super::iconfile::read_path(p, path, max),
@@ -103,6 +460,7 @@ pub fn image_read(p: &Path, kind: ImageKind, path: &str, max: u64) -> Result<Vec
 pub fn image_extract(p: &Path, kind: ImageKind, path: &str) -> Result<PathBuf, String> {
     match kind {
         ImageKind::Ext => extfs::extract_to_temp(p, path),
+        ImageKind::Ntfs => super::ntfs::extract_to_temp(p, path),
         ImageKind::Iso => isofs::extract_to_temp(p, path),
         ImageKind::ThumbCache => super::thumbcache::extract_to_temp(p, path),
         ImageKind::Icon => super::iconfile::extract_to_temp(p, path),
@@ -119,11 +477,55 @@ pub fn can_rename(p: &Path) -> bool {
 
 // ------------------------------------------------------------------ フォルダ
 
-/// フォルダの中を再帰で一覧にする。シンボリックリンクはたどらず、一覧にも出さない。
-/// フォルダごとに仕事を分け、数本のスレッドで同時に読む（ディスクやネットワークの待ち時間を重ねる。
-/// WizTree も、MFT を使えない走査ではスレッドを増やして速くしている）。結果は並べ替えるので、順序は 1 本で読んだときと同じ。
+/// 走査中の項目数（読込中の表示に使う。走査を始めるたびに 0 へ戻す）。
+pub static SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 読めずに飛ばしたフォルダ・項目の数（直近の走査の分）。
+pub static SCAN_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// フォルダを一覧にする（フォルダの ID・ディスク上の大きさつき）。
+/// Windows でドライブ全体（`C:\\`）を開いたときは、NTFS の MFT を直接読む（WizTree と同じ。管理者の権限が要る）。
+/// 読めなければ（権限が無い・NTFS でない）、ふつうの走査に戻る。
+pub fn scan_path(p: &Path) -> Result<Scan, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(letter) = super::ntfs::drive_root(p) {
+        use std::sync::atomic::Ordering;
+        SCAN_COUNT.store(0, Ordering::Relaxed);
+        SCAN_SKIPPED.store(0, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        match super::ntfs::list_drive(letter, &SCAN_COUNT) {
+            Ok(v) => {
+                crate::log::info("archive", &format!("MFT {letter}: {} entries in {} ms", v.entries.len(), t.elapsed().as_millis()));
+                return Ok(v);
+            }
+            Err(e) => crate::log::info("archive", &format!("MFT {letter}: not used ({}), scanning folders", e.replace('\n', " / "))),
+        }
+    }
+    scan_dir(p, true)
+}
+
+/// フォルダの走査の結果。
+pub struct Scan {
+    pub entries: Vec<Entry>,
+    /// フォルダの (相対パス `a/b/`, ID)。根は `""`。変更ジャーナルで「どのフォルダが変わったか」を引くのに使う。
+    pub dir_ids: Vec<(String, u64)>,
+}
+
+/// フォルダの中を再帰で一覧にする（`scan_dir` の一覧だけ。ディスク上の大きさは入れない）。
+#[cfg(test)]
 pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    Ok(scan_dir(root, false)?.entries)
+}
+
+/// フォルダの中を再帰で一覧にする。シンボリックリンク・ジャンクションはたどらず、一覧にも出さない。
+/// フォルダごとに仕事を分け、数本のスレッドで同時に読む（SSD・ネットワークの待ち時間を重ねる。
+/// WizTree も、MFT を使えない走査ではスレッドを増やして速くしている）。結果は並べ替えるので、順序は 1 本で読んだときと同じ。
+/// HDD（シークのあるディスク）では 1 本・低い優先度で読む（何本も同時に読むと、ヘッドが行き来して遅くうるさい）。
+/// ドライブ全体（`C:\`）のように、権限の無いフォルダ・UTF-8 にできない名前が混ざっていても止めず、
+/// それらは飛ばして数える（`SCAN_SKIPPED`）。読めないのが根のフォルダそのものなら失敗にする。
+/// `on_disk` なら、ファイルの `packed` にディスク上の大きさを入れる（一覧の「ディスク上」の列）。
+pub fn scan_dir(root: &Path, on_disk: bool) -> Result<Scan, String> {
+    use super::fastscan;
+    use std::sync::atomic::Ordering;
     use std::sync::{Condvar, Mutex};
 
     struct Queue {
@@ -132,47 +534,54 @@ pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
         active: usize,
         error: Option<String>,
     }
+    // 根が読めなければ、すぐに失敗を返す（中のフォルダの失敗は飛ばす）
+    std::fs::read_dir(root).map_err(|e| format!("{}\n{e}", root.display()))?;
     let q = Mutex::new(Queue { jobs: vec![(root.to_path_buf(), String::new())], active: 0, error: None });
     let cv = Condvar::new();
-    let count = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get() * 2).clamp(2, 8);
+    let count = &SCAN_COUNT;
+    let skipped = &SCAN_SKIPPED;
+    count.store(0, Ordering::Relaxed);
+    skipped.store(0, Ordering::Relaxed);
+    let spinning = fastscan::seek_penalty(root) == Some(true);
+    // SSD・ネットワークは、待ちを重ねるためコア数より多めに。HDD は 1 本
+    let threads = if spinning { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get() * 2).clamp(4, 16) };
+    crate::log::info("archive", &format!("scan {}: {} thread(s){}", root.display(), threads, if spinning { ", spinning disk" } else { "" }));
 
-    // 1 つのフォルダを読む。読んだ項目は `out` へ、中のフォルダは `subs` へ
-    let scan = |dir: &Path, prefix: &str, out: &mut Vec<Entry>, subs: &mut Vec<(PathBuf, String)>| -> Result<(), String> {
-        let rd = std::fs::read_dir(dir).map_err(|e| format!("{}\n{e}", dir.display()))?;
-        for ent in rd {
-            let ent = ent.map_err(|e| e.to_string())?;
-            let ft = ent.file_type().map_err(|e| e.to_string())?;
-            if ft.is_symlink() {
-                continue;
+    // 1 つのフォルダを読む。読んだ項目は `out` へ、中のフォルダは `subs` へ、フォルダの ID は `ids` へ
+    let scan = |dir: &Path, prefix: &str, out: &mut Vec<Entry>, ids: &mut Vec<(String, u64)>, subs: &mut Vec<(PathBuf, String)>| -> Result<(), String> {
+        let mut items = Vec::new();
+        match fastscan::list_one(dir, &mut items) {
+            Ok(n) => {
+                skipped.fetch_add(n, Ordering::Relaxed);
             }
-            let name = ent
-                .file_name()
-                .into_string()
-                .map_err(|_| if crate::lang::is_en() { format!("Name is not UTF-8: {}", ent.path().display()) } else { format!("UTF-8 でない名前があります: {}", ent.path().display()) })?;
-            if !ft.is_dir() && !ft.is_file() {
-                continue;
+            Err(()) => {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
+        }
+        for it in items {
             if count.fetch_add(1, Ordering::Relaxed) >= MAX_ENTRIES {
                 return Err(if crate::lang::is_en() { format!("Too many entries (up to {MAX_ENTRIES})") } else { format!("項目が多すぎます（{MAX_ENTRIES} 件まで）") });
             }
-            if ft.is_dir() {
-                let rel = format!("{prefix}{name}/");
+            if it.dir {
+                let rel = format!("{prefix}{}/", it.name);
                 out.push(Entry { path: rel.clone(), is_dir: true, size: 0, packed: None });
-                subs.push((ent.path(), rel));
+                ids.push((rel.clone(), it.id));
+                subs.push((dir.join(&it.name), rel));
             } else {
-                let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push(Entry { path: format!("{prefix}{name}"), is_dir: false, size, packed: None });
+                out.push(Entry { path: format!("{prefix}{}", it.name), is_dir: false, size: it.size, packed: on_disk.then_some(it.alloc) });
             }
         }
         Ok(())
     };
 
-    let parts: Vec<Vec<Entry>> = std::thread::scope(|sc| {
+    let parts: Vec<(Vec<Entry>, Vec<(String, u64)>)> = std::thread::scope(|sc| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 sc.spawn(|| {
+                    fastscan::lower_priority(spinning);
                     let mut mine: Vec<Entry> = Vec::new();
+                    let mut ids: Vec<(String, u64)> = Vec::new();
                     let mut g = q.lock().unwrap();
                     loop {
                         if g.error.is_some() {
@@ -182,7 +591,7 @@ pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
                             g.active += 1;
                             drop(g);
                             let mut subs = Vec::new();
-                            let r = scan(&dir, &prefix, &mut mine, &mut subs);
+                            let r = scan(&dir, &prefix, &mut mine, &mut ids, &mut subs);
                             g = q.lock().unwrap();
                             g.active -= 1;
                             match r {
@@ -199,7 +608,7 @@ pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
                             g = cv.wait(g).unwrap();
                         }
                     }
-                    mine
+                    (mine, ids)
                 })
             })
             .collect();
@@ -208,9 +617,15 @@ pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
     if let Some(e) = q.into_inner().unwrap().error {
         return Err(e);
     }
-    let mut out: Vec<Entry> = parts.into_iter().flatten().collect();
-    out.sort_unstable_by(|a, b| a.path.cmp(&b.path)); // パスは重ならないので、不安定ソートでも順序は決まる
-    Ok(out)
+    let mut entries = Vec::new();
+    let mut dir_ids = vec![(String::new(), fastscan::dir_id(root))];
+    for (e, i) in parts {
+        entries.extend(e);
+        dir_ids.extend(i);
+    }
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path)); // パスは重ならないので、不安定ソートでも順序は決まる
+    dir_ids.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(Scan { entries, dir_ids })
 }
 
 // ------------------------------------------------------------------ zip の読み取り
@@ -369,12 +784,12 @@ pub fn list_zip_file(path: &Path) -> Result<Vec<Entry>, String> {
 /// フォルダなら中を、tar 系ならその一覧を、そうでなければ zip の目録を一覧にする。
 pub fn list_path(p: &Path) -> Result<Vec<Entry>, String> {
     if p.is_dir() {
-        list_dir(p)
-    } else if let Some(k) = tarlist::kind_of(p) {
+        Ok(scan_path(p)?.entries)    } else if let Some(k) = tarlist::kind_of(p) {
         tarlist::list_file(p, k)
     } else if let Some(k) = image_kind(p) {
         match k {
             ImageKind::Ext => extfs::list_file(p),
+            ImageKind::Ntfs => super::ntfs::list_file(p),
             ImageKind::Iso => isofs::list_file(p),
             ImageKind::ThumbCache => super::thumbcache::list_file(p),
             ImageKind::Icon => super::iconfile::list_file(p),
@@ -482,23 +897,26 @@ fn content_has(data: &[u8], needle: &str) -> bool {
 /// フォルダ・zip の中のファイルのうち、本文に `needle` を含む物のパスを返す（`Entry::path` と同じ形）。
 /// フォルダ・zip・ext2/3/4 のイメージ（tar 系は目録しか読めないので探さない）。大きさが `CONTENT_MAX_FILE` を超える物・バイナリは飛ばす。
 /// `cancel` が true を返したら、そこで打ち切る（打ち直されたとき）。
-pub fn search_contents(root: &Path, entries: &[Entry], needle: &str, cancel: &dyn Fn() -> bool) -> Vec<String> {
+pub fn search_contents<L: Listing + ?Sized>(root: &Path, entries: &L, needle: &str, cancel: &dyn Fn() -> bool) -> Vec<String> {
     let needle = needle.trim();
     let mut hits = Vec::new();
     if needle.is_empty() {
         return hits;
     }
     if root.is_dir() {
-        for e in entries.iter().filter(|e| !e.is_dir && e.size <= CONTENT_MAX_FILE as u64) {
+        entries.visit(&mut |path, is_dir, size, _| {
             if cancel() {
-                break;
+                return false;
             }
-            if let Ok(data) = std::fs::read(root.join(&e.path)) {
-                if content_has(&data, needle) {
-                    hits.push(e.path.clone());
+            if !is_dir && size <= CONTENT_MAX_FILE as u64 {
+                if let Ok(data) = std::fs::read(root.join(path)) {
+                    if content_has(&data, needle) {
+                        hits.push(path.to_string());
+                    }
                 }
             }
-        }
+            true
+        });
     } else if is_zip_path(root) {
         let Ok(len) = std::fs::metadata(root).map(|m| m.len()) else { return hits };
         if len > MAX_ZIP {
@@ -517,6 +935,7 @@ pub fn search_contents(root: &Path, entries: &[Entry], needle: &str, cancel: &dy
     } else if let Some(k) = image_kind(root) {
         let each = |f: &mut dyn FnMut(&str, Vec<u8>) -> bool| match k {
             ImageKind::Ext => extfs::each_file(root, CONTENT_MAX_FILE as u64, f),
+            ImageKind::Ntfs => super::ntfs::each_file(root, CONTENT_MAX_FILE as u64, f),
             ImageKind::Iso => isofs::each_file(root, CONTENT_MAX_FILE as u64, f),
             ImageKind::ThumbCache => super::thumbcache::each_file(root, CONTENT_MAX_FILE as u64, f),
             ImageKind::Icon => super::iconfile::each_file(root, CONTENT_MAX_FILE as u64, f),
@@ -888,47 +1307,112 @@ pub fn rename_dir(root: &Path, old: &[Entry], new: &[String]) -> Result<usize, S
 
 /// 階層の 1 つ（フォルダが先・名前順。フォルダの大きさは中身の合計）。
 pub struct Node {
-    pub name: String,
+    /// 名前（同じ名前は 1 つの実体を分け合う。面積図の木とも分け合う）。
+    pub name: std::sync::Arc<str>,
     pub is_dir: bool,
     pub size: u64,
     pub packed: u64,
     pub children: Vec<Node>,
 }
 
-pub fn build_tree(entries: &[Entry]) -> Node {
-    let mut root = Node { name: String::new(), is_dir: true, size: 0, packed: 0, children: Vec::new() };
-    for e in entries {
-        let comps: Vec<&str> = e.path.trim_end_matches('/').split('/').filter(|c| !c.is_empty()).collect();
-        let mut cur = &mut root;
-        for (k, c) in comps.iter().enumerate() {
-            let last = k + 1 == comps.len();
-            let is_dir = !last || e.is_dir;
-            let at = match cur.children.iter().position(|n| n.name == *c && n.is_dir == is_dir) {
+pub fn build_tree<L: Listing + ?Sized>(entries: &L) -> Node {
+    // 平らな配列に作ってから木にする。子の探しは「親 → (名前 → 番号)」の表なので、
+    // 1 つのフォルダに何十万の項目があっても、件数に比例する時間で作れる（以前は兄弟を順に探して 2 乗になっていた）
+    use crate::neo::fxhash::FxMap;
+    struct Slot {
+        name: std::sync::Arc<str>,
+        is_dir: bool,
+        size: u64,
+        packed: u64,
+        kids: Vec<usize>,
+    }
+    // 同じ名前は 1 つの実体を分け合う（desktop.ini・index.js などは何千回も出る）
+    let mut names: std::collections::HashSet<std::sync::Arc<str>, std::hash::BuildHasherDefault<crate::neo::fxhash::FxHasher>> = Default::default();
+    let mut intern = move |c: &str| -> std::sync::Arc<str> {
+        if let Some(a) = names.get(c) {
+            return a.clone();
+        }
+        let a: std::sync::Arc<str> = c.into();
+        names.insert(a.clone());
+        a
+    };
+    // 走査の結果のように、パスが重ならず `//` も無い一覧なら、ファイルは同じ名前の物と合わせる必要が無い。
+    // そのときはファイルを表に入れない（表に入るのはフォルダだけになり、ドライブ全体でも表が小さく速い）
+    let unique = entries.sorted_unique();
+    let mut slots: Vec<Slot> = Vec::with_capacity(entries.count() + 1);
+    slots.push(Slot { name: "".into(), is_dir: true, size: 0, packed: 0, kids: Vec::new() });
+    let mut dirs: FxMap<usize, FxMap<Box<str>, usize>> = Default::default();
+    let mut files: FxMap<usize, FxMap<Box<str>, usize>> = Default::default();
+    entries.visit(&mut |path, e_dir, e_size, e_packed| {
+        let path = path.trim_end_matches('/');
+        let mut comps = path.split('/').filter(|c| !c.is_empty()).peekable();
+        let mut cur = 0usize;
+        while let Some(c) = comps.next() {
+            let last = comps.peek().is_none();
+            let is_dir = !last || e_dir;
+            let table = if is_dir { &mut dirs } else { &mut files };
+            let found = if unique && !is_dir { None } else { table.get(&cur).and_then(|m| m.get(c)).copied() };
+            let at = match found {
                 Some(a) => a,
                 None => {
-                    cur.children.push(Node { name: (*c).to_string(), is_dir, size: 0, packed: 0, children: Vec::new() });
-                    cur.children.len() - 1
+                    let a = slots.len();
+                    slots.push(Slot { name: intern(c), is_dir, size: 0, packed: 0, kids: Vec::new() });
+                    slots[cur].kids.push(a);
+                    if is_dir || !unique {
+                        table.entry(cur).or_default().insert(c.into(), a);
+                    }
+                    a
                 }
             };
-            cur = &mut cur.children[at];
-            if last && !e.is_dir {
-                cur.size = e.size;
-                cur.packed = e.packed.unwrap_or(0);
+            cur = at;
+            if last && !e_dir {
+                slots[cur].size = e_size;
+                slots[cur].packed = e_packed.unwrap_or(0);
+            }
+        }
+        true
+    });
+    drop(dirs);
+    drop(files);
+    // 深い入れ子でもスタックが溢れないよう、再帰を使わずに組む（子を先に作る: 番号の大きい方から）
+    let mut built: Vec<Option<Node>> = Vec::with_capacity(slots.len());
+    built.resize_with(slots.len(), || None);
+    for i in (0..slots.len()).rev() {
+        let kids = std::mem::take(&mut slots[i].kids);
+        let name = slots[i].name.clone();
+        let s = &slots[i];
+        let mut children: Vec<Node> = kids.iter().map(|&k| built[k].take().unwrap()).collect();
+        let (size, packed) = if s.is_dir { (children.iter().map(|c| c.size).sum(), children.iter().map(|c| c.packed).sum()) } else { (s.size, s.packed) };
+        if children.len() > 1 {
+            // 小文字の写しを作らずに比べる（何百万の名前の写しを作ると、時間もメモリも食う）
+            children.sort_unstable_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| cmp_lower(&a.name, &b.name)).then_with(|| a.name.cmp(&b.name)));
+        }
+        built[i] = Some(Node { name, is_dir: s.is_dir, size, packed, children });
+    }
+    built[0].take().unwrap()
+}
+
+/// 小文字にした名前どうしの比較（`a.to_lowercase().cmp(&b.to_lowercase())` と同じ順。写しを作らない）。
+fn cmp_lower(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// 木の中のフォルダの数（根は数えない）。
+pub fn count_dirs(n: &Node) -> usize {
+    let mut k = 0;
+    let mut stack = vec![n];
+    while let Some(m) = stack.pop() {
+        for c in &m.children {
+            if c.is_dir {
+                k += 1;
+                stack.push(c);
             }
         }
     }
-    fn sum(n: &mut Node) {
-        for c in &mut n.children {
-            sum(c);
-        }
-        if n.is_dir {
-            n.size = n.children.iter().map(|c| c.size).sum();
-            n.packed = n.children.iter().map(|c| c.packed).sum();
-        }
-        n.children.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
-    }
-    sum(&mut root);
-    root
+    k
 }
 
 /// 検索（検索バー）: 階層 `root` から、名前が `needle` を含む項目と、その親のフォルダだけを残した木を作る。
@@ -938,7 +1422,7 @@ pub fn build_tree(entries: &[Entry]) -> Node {
 /// 大文字を含まなければ、ASCII の大文字小文字を無視する（本文の検索と同じ）。
 pub fn filter_tree(root: &Node, needle: &str, content: &HashSet<String>) -> (Node, Vec<Vec<String>>) {
     let needle = needle.trim_end_matches('/');
-    let mut out = Node { name: String::new(), is_dir: true, size: root.size, packed: root.packed, children: Vec::new() };
+    let mut out = Node { name: "".into(), is_dir: true, size: root.size, packed: root.packed, children: Vec::new() };
     let mut hits: Vec<Vec<String>> = Vec::new();
     if needle.is_empty() {
         return (out, hits);
@@ -946,19 +1430,26 @@ pub fn filter_tree(root: &Node, needle: &str, content: &HashSet<String>) -> (Nod
     let fold = !needle.bytes().any(|b| b.is_ascii_uppercase());
     let key = if fold { needle.to_ascii_lowercase() } else { needle.to_string() };
     let by_path = key.contains('/');
-    fn walk(n: &Node, prefix: &mut Vec<String>, key: &str, fold: bool, by_path: bool, content: &HashSet<String>, hits: &mut Vec<Vec<String>>) -> Option<Node> {
-        prefix.push(n.name.clone());
-        let target = if by_path { prefix.join("/") } else { n.name.clone() };
-        let by_name = if fold { target.to_ascii_lowercase().contains(key) } else { target.contains(key) };
-        let own = by_name || (!n.is_dir && content.contains(&prefix.join("/"))); // 本文に一致したファイルも残す
+    // 数百万項目を打鍵のたびに調べるので、項目ごとに文字列を作らない（道筋は `&str` の列で持ち、要る時だけつなぐ）
+    fn contains(hay: &str, key: &str, fold: bool) -> bool {
+        if !fold {
+            return hay.contains(key);
+        }
+        let (h, k) = (hay.as_bytes(), key.as_bytes()); // key は小文字にしてある
+        k.len() <= h.len() && h.windows(k.len()).any(|w| w.iter().zip(k).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    }
+    fn walk<'a>(n: &'a Node, prefix: &mut Vec<&'a str>, key: &str, fold: bool, by_path: bool, content: &HashSet<String>, hits: &mut Vec<Vec<String>>) -> Option<Node> {
+        prefix.push(&n.name);
+        let by_name = if by_path { contains(&prefix.join("/"), key, fold) } else { contains(&n.name, key, fold) };
+        let own = by_name || (!n.is_dir && !content.is_empty() && content.contains(&prefix.join("/"))); // 本文に一致したファイルも残す
         if own {
-            hits.push(prefix.clone());
+            hits.push(prefix.iter().map(|s| s.to_string()).collect());
         }
         let kids: Vec<Node> = n.children.iter().filter_map(|c| walk(c, prefix, key, fold, by_path, content, hits)).collect();
         prefix.pop();
         (own || !kids.is_empty()).then(|| Node { name: n.name.clone(), is_dir: n.is_dir, size: n.size, packed: n.packed, children: kids })
     }
-    let mut prefix = Vec::new();
+    let mut prefix: Vec<&str> = Vec::new();
     out.children = root.children.iter().filter_map(|c| walk(c, &mut prefix, &key, fold, by_path, content, &mut hits)).collect();
     (out, hits)
 }
@@ -989,58 +1480,79 @@ fn esc(s: &str, out: &mut String) {
     }
 }
 
-/// 一覧の見出しの 1 行（ファイル数・フォルダ数・合計の大きさ。`packed` なら圧縮後も）。
-pub fn summary(entries: &[Entry], packed: bool) -> String {
-    let root = build_tree(entries);
-    let files = entries.iter().filter(|e| !e.is_dir).count();
-    let mut dirs = HashSet::new();
-    for e in entries {
-        let comps: Vec<&str> = e.path.trim_end_matches('/').split('/').collect();
-        let upto = if e.is_dir { comps.len() } else { comps.len() - 1 };
-        for k in 1..=upto {
-            dirs.insert(comps[..k].join("/"));
-        }
-    }
-    let mut s = format!("{files} files, {} folders, {}", dirs.len(), human_size(root.size));
-    if packed {
-        s.push_str(&format!(" (packed {})", human_size(root.packed)));
+/// 一覧の見出しの 1 行（ファイル数・フォルダ数・合計の大きさ。`packed` なら圧縮後も）。`root` は `build_tree(entries)`。
+#[cfg(test)]
+pub fn summary_of<L: Listing + ?Sized>(root: &Node, entries: &L, packed: bool) -> String {
+    summary_with(root, entries, packed.then_some("packed"))
+}
+
+/// `summary_of` の、2 つ目の大きさの見出しを選べる版（zip なら "packed"、フォルダ・ドライブなら "on disk"）。
+pub fn summary_with<L: Listing + ?Sized>(root: &Node, entries: &L, second: Option<&str>) -> String {
+    let files = entries.file_count();
+    let mut s = format!("{files} files, {} folders, {}", count_dirs(root), human_size(root.size));
+    if let Some(label) = second {
+        s.push_str(&format!(" ({label} {})", human_size(root.packed)));
     }
     s
 }
 
+/// 一覧の 2 つ目の大きさの見出し。zip・tar・gz なら圧縮後（"packed"）、フォルダ・ドライブ・NTFS のイメージならディスク上（"on disk"）。
+/// 2 つ目の大きさが無い一覧なら None。
+pub fn second_size_label<L: Listing + ?Sized>(root_path: &Path, entries: &L) -> Option<&'static str> {
+    let mut any = false;
+    entries.visit(&mut |_, _, _, p| {
+        any = p.is_some();
+        !any
+    });
+    if !any && !is_zip_path(root_path) {
+        return None;
+    }
+    Some(if root_path.is_dir() || image_kind(root_path) == Some(ImageKind::Ntfs) { "on disk" } else { "packed" })
+}
+
 /// 階層ツリー（フォルダが先・名前順・フォルダの大きさは中身の合計）を HelpView 向けの HTML にする。
 /// `packed` が true なら圧縮後サイズの列も出す（zip）。色は `#rrggbb`。
-pub fn to_html(title: &str, entries: &[Entry], packed: bool, bg: &str, fg: &str, dim: &str) -> String {
+pub fn to_html<L: Listing + ?Sized>(title: &str, entries: &L, second: Option<&str>, bg: &str, fg: &str, dim: &str) -> String {
+    let packed = second.is_some();
     let root = build_tree(entries);
     let mut head = String::new();
     esc(title, &mut head);
     let mut sum = String::new();
-    esc(&summary(entries, packed), &mut sum);
+    esc(&summary_with(&root, entries, second), &mut sum);
     let mut body = format!("<p><b>{head}</b><br><font color=\"{dim}\">{sum}</font></p>");
-    if entries.is_empty() {
+    if entries.count() == 0 {
         body.push_str(crate::lang::tr("<p>（空です）</p>", "<p>(Empty)</p>"));
     } else {
         body.push_str("<table border=\"0\" cellspacing=\"0\" cellpadding=\"1\">");
-        fn walk(n: &Node, depth: usize, packed: bool, dim: &str, out: &mut String) {
-            for c in &n.children {
-                out.push_str("<tr><td>");
-                for _ in 0..depth {
-                    out.push_str("&nbsp;&nbsp;&nbsp;&nbsp;");
-                }
-                out.push_str(if c.is_dir { "[+] " } else { "&nbsp;&nbsp;&nbsp;" }); // ファイルも名前の位置をそろえる
-                esc(&c.name, out);
-                if c.is_dir {
-                    out.push('/');
-                }
-                out.push_str(&format!("&nbsp;&nbsp;</td><td align=\"right\"><font color=\"{dim}\">{}</font></td>", human_size(c.size)));
-                if packed {
-                    out.push_str(&format!("<td align=\"right\"><font color=\"{dim}\">&nbsp;&nbsp;{}</font></td>", human_size(c.packed)));
-                }
-                out.push_str("</tr>");
-                walk(c, depth + 1, packed, dim, out);
+        // 深さ優先で、上から MAX_HTML_ROWS 行まで（再帰を使わない）
+        let mut rows = 0usize;
+        let mut stack: Vec<(&Node, usize)> = root.children.iter().rev().map(|c| (c, 0)).collect();
+        while let Some((c, depth)) = stack.pop() {
+            if rows >= MAX_HTML_ROWS {
+                break;
             }
+            rows += 1;
+            let out = &mut body;
+            out.push_str("<tr><td>");
+            for _ in 0..depth {
+                out.push_str("&nbsp;&nbsp;&nbsp;&nbsp;");
+            }
+            out.push_str(if c.is_dir { "[+] " } else { "&nbsp;&nbsp;&nbsp;" }); // ファイルも名前の位置をそろえる
+            esc(&c.name, out);
+            if c.is_dir {
+                out.push('/');
+            }
+            out.push_str(&format!("&nbsp;&nbsp;</td><td align=\"right\"><font color=\"{dim}\">{}</font></td>", human_size(c.size)));
+            if packed {
+                out.push_str(&format!("<td align=\"right\"><font color=\"{dim}\">&nbsp;&nbsp;{}</font></td>", human_size(c.packed)));
+            }
+            out.push_str("</tr>");
+            stack.extend(c.children.iter().rev().map(|k| (k, depth + 1)));
         }
-        walk(&root, 0, packed, dim, &mut body);
+        if rows >= MAX_HTML_ROWS && !stack.is_empty() {
+            let note = if crate::lang::is_en() { format!("… (more than {MAX_HTML_ROWS} rows, the rest is omitted. Use the tree or the map)") } else { format!("…（{MAX_HTML_ROWS} 行を超えたため、残りは省略。木か面積図で見てください）") };
+            body.push_str(&format!("<tr><td><font color=\"{dim}\">{note}</font></td></tr>"));
+        }
         body.push_str("</table>");
     }
     format!("<html><body bgcolor=\"{bg}\" text=\"{fg}\">{body}</body></html>")
@@ -1336,19 +1848,89 @@ mod tests {
     }
 
     #[test]
+    fn build_tree_is_fast_for_a_huge_flat_folder_and_counts_dirs() {
+        // 1 つのフォルダに 20 万ファイル（以前は兄弟を順に探して 2 乗の時間がかかった）
+        let mut ents: Vec<Entry> = (0..200_000).map(|i| Entry { path: format!("big/f{i:06}.bin"), is_dir: false, size: 1, packed: None }).collect();
+        ents.push(Entry { path: "a/b/c/".into(), is_dir: true, size: 0, packed: None });
+        let t = std::time::Instant::now();
+        let root = build_tree(&ents);
+        assert!(t.elapsed().as_secs() < 10);
+        assert_eq!(root.size, 200_000);
+        assert_eq!(count_dirs(&root), 4); // big, a, a/b, a/b/c
+        assert!(summary_of(&root, &ents, false).starts_with("200000 files, 4 folders"));
+        // フォルダが先・名前順
+        assert_eq!(&*root.children[0].name, "a");
+        assert_eq!(&*root.children[1].children[0].name, "f000000.bin");
+    }
+
+    #[test]
+    fn html_is_cut_after_max_rows() {
+        let ents: Vec<Entry> = (0..MAX_HTML_ROWS + 50).map(|i| Entry { path: format!("f{i:06}"), is_dir: false, size: 1, packed: None }).collect();
+        let html = to_html("t", &ents, None, "#000000", "#ffffff", "#888888");
+        assert_eq!(html.matches("<tr>").count(), MAX_HTML_ROWS + 1);
+    }
+
+    #[test]
+    fn list_dir_accepts_more_than_fifty_thousand_entries() {
+        let dir = std::env::temp_dir().join(format!("neonote_many_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in 0..60 {
+            let sub = dir.join(format!("d{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..1000 {
+                std::fs::write(sub.join(format!("{f}")), b"").unwrap();
+            }
+        }
+        let v = list_dir(&dir).unwrap();
+        assert_eq!(v.len(), 60 + 60_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_list_round_trips_and_reads_any_row() {
+        let mut v: Vec<Entry> = Vec::new();
+        v.push(Entry { path: "a/".into(), is_dir: true, size: 0, packed: None });
+        for i in 0..100 {
+            v.push(Entry { path: format!("a/日本語フォルダ/ファイル{i:03}.txt"), is_dir: false, size: i, packed: if i % 3 == 0 { Some(i / 2) } else { None } });
+        }
+        // 共通の先頭が多バイト文字の途中で切れる組（"あ" と "い" は先頭 2 バイトが同じ）
+        v.push(Entry { path: "b/あ".into(), is_dir: false, size: 7, packed: None });
+        v.push(Entry { path: "b/い".into(), is_dir: false, size: 8, packed: None });
+        let l = List::from_vec(v.clone());
+        assert_eq!(l.len(), v.len());
+        assert!(!l.is_empty() && l.has_packed() && l.sorted_unique());
+        assert_eq!(l.file_count(), v.len() - 1);
+        assert_eq!(l.to_vec(), v);
+        for i in [0, 1, 15, 16, 17, 63, 64, 99, 100, 101, 102] {
+            assert_eq!(l.get(i).as_ref(), v.get(i), "row {i}");
+        }
+        assert!(l.get(v.len()).is_none());
+        // 詰めた方が小さい
+        let plain: usize = v.iter().map(|e| e.path.len() + std::mem::size_of::<Entry>()).sum();
+        assert!(l.heap_bytes() < plain / 2, "{} vs {plain}", l.heap_bytes());
+        // 木・集計が Vec と同じ
+        let (a, b) = (build_tree(&v), build_tree(&l));
+        assert_eq!(summary_of(&a, &v, true), summary_of(&b, &l, true));
+        assert_eq!(to_html("t", &v, Some("packed"), "#000000", "#ffffff", "#888888"), to_html("t", &l, Some("packed"), "#000000", "#ffffff", "#888888"));
+        assert_eq!(crate::ui::treemap::build(&v).size, crate::ui::treemap::build(&l).size);
+        assert!(!List::from_vec(vec![Entry { path: "b".into(), is_dir: false, size: 0, packed: None }, Entry { path: "a".into(), is_dir: false, size: 0, packed: None }]).sorted_unique());
+        assert!(List::from_vec(Vec::new()).is_empty());
+    }
+
+    #[test]
     fn tree_html_shows_hierarchy_sizes_and_escapes() {
         let mut v = vec![e("z.txt"), e("<d>/"), e("<d>/a&b.txt"), e("deep/x/y.txt")];
         v[0].size = 2048;
         v[2].size = 10;
         v[3].size = 5;
-        let h = to_html("t<>", &v, false, "#000000", "#ffffff", "#888888");
+        let h = to_html("t<>", &v, None, "#000000", "#ffffff", "#888888");
         assert!(h.contains("t&lt;&gt;") && h.contains("&lt;d&gt;/") && h.contains("a&amp;b.txt"));
         assert!(h.contains("3 files, 3 folders, 2.0 KB") || h.contains("3 files, 3 folders, 2.0 KB"), "{h}");
         // フォルダが先、深さの分だけ字下げ、フォルダの大きさは中身の合計
         assert!(h.find("deep/").unwrap() < h.find("z.txt").unwrap());
         assert!(h.contains("&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;y.txt"));
         assert!(!h.contains("packed"));
-        assert!(to_html("z", &[], true, "#0", "#f", "#8").contains("空です"));
+        assert!(to_html("z", &[], Some("packed"), "#0", "#f", "#8").contains("空です"));
         assert_eq!(human_size(1023), "1023 B");
         assert_eq!(human_size(1536), "1.5 KB");
     }
@@ -1357,7 +1939,7 @@ mod tests {
     fn missing_parent_dirs_are_synthesized_in_the_tree() {
         let z = make_zip(&[(b"only/deep/file.txt", 0, b"abc")], b"");
         let v = list_zip(&z).unwrap();
-        let h = to_html("z", &v, true, "#0", "#f", "#8");
+        let h = to_html("z", &v, Some("packed"), "#0", "#f", "#8");
         assert!(h.contains("only/") && h.contains("deep/") && h.contains("1 files, 2 folders") && h.contains("packed 3 B"));
     }
 
@@ -1369,7 +1951,7 @@ mod tests {
         let (t, hits) = filter_tree(&root, "foo", &HashSet::new());
         assert_eq!(hits, vec![vec!["data".to_string(), "a".to_string(), "Foo.json".to_string()]]);
         assert_eq!(t.children.len(), 1);
-        assert_eq!(t.children[0].name, "data");
+        assert_eq!(&*t.children[0].name, "data");
         assert_eq!(t.children[0].children.len(), 1); // b は残らない
         // 大文字を含めると区別する
         assert!(filter_tree(&root, "FOO", &HashSet::new()).1.is_empty());

@@ -179,10 +179,10 @@ mod tests {
     fn deep_zoom_and_cells_outside_the_frame_are_safe() {
         let mut kids = vec![];
         for i in 0..30 {
-            kids.push(Node { name: format!("f{i}"), size: 1000 + i, is_dir: false, children: vec![] });
+            kids.push(Node { name: format!("f{i}").into(), size: 1000 + i, is_dir: false, children: vec![] });
         }
         kids.sort_by_key(|k| std::cmp::Reverse(k.size));
-        let root = Node { name: String::new(), size: kids.iter().map(|k| k.size).sum(), is_dir: true, children: kids };
+        let root = Node { name: "".into(), size: kids.iter().map(|k| k.size).sum(), is_dir: true, children: kids };
         let frame = Rect { x: 10.0, y: 20.0, w: 120.0, h: 80.0 };
         for z in [1.0, 50.0, 1.0e4, 1.0e7] {
             let mut cam = Camera::FIT;

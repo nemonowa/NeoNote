@@ -142,3 +142,164 @@ fn perf_map_view() {
         println!("PERF map_view zoom={zoom} layout_view_ms={:.1} cells={}", ms(t), cells.len());
     }
 }
+
+/// 100 万項目の一覧から、一覧の木（`archive::build_tree`）と面積図の木（`treemap::build`）を作る時間。
+#[test]
+#[ignore]
+fn perf_million_entries() {
+    use crate::neo::archive::{build_tree, summary_of, Entry};
+    let mut ents: Vec<Entry> = (0..500_000).map(|i| Entry { path: format!("flat/f{i:07}.bin"), is_dir: false, size: 1 + i as u64 % 97, packed: None }).collect();
+    ents.extend((0..500_000).map(|i| Entry { path: format!("deep/d{}/e{}/f{i}.txt", i % 1000, i % 37), is_dir: false, size: 3, packed: None }));
+    let t = Instant::now();
+    let root = build_tree(&ents);
+    let s = summary_of(&root, &ents, false);
+    println!("PERF million archive_build_tree_ms={:.1} {s}", ms(t));
+    let t = Instant::now();
+    let tree = crate::ui::treemap::build(&ents);
+    println!("PERF million treemap_build_ms={:.1} size={}", ms(t), tree.size);
+}
+
+/// ドライブ全体の規模（200 万項目・深さのある木）で、一覧・一覧の木・面積図の木の時間とメモリ。
+#[test]
+#[ignore]
+fn perf_drive_scale() {
+    use crate::neo::archive::{build_tree, Entry};
+    let base = mem_kib("VmRSS:");
+    let mut ents: Vec<Entry> = Vec::with_capacity(2_000_000);
+    for i in 0..2_000_000u64 {
+        ents.push(Entry { path: format!("Windows/WinSxS/amd64_component_{}_31bf3856ad364e35/sub{}/file_{i}.dll", i / 50, i % 7), is_dir: false, size: 1 + i % 4093, packed: None });
+    }
+    ents.sort_unstable_by(|a, b| a.path.cmp(&b.path)); // 走査（list_dir）の結果と同じく、パス順
+    let after_list = mem_kib("VmRSS:");
+    let t = Instant::now();
+    let a = build_tree(&ents);
+    let at = ms(t);
+    let after_a = mem_kib("VmRSS:");
+    let t = Instant::now();
+    let m = crate::ui::treemap::build(&ents);
+    let mt = ms(t);
+    let after_m = mem_kib("VmRSS:");
+    println!("PERF drive entries={} list_mb={} archive_tree_ms={at:.0} archive_tree_mb={} treemap_ms={mt:.0} treemap_mb={} peak_mb={}", ents.len(), (after_list - base) / 1024, (after_a - after_list) / 1024, (after_m - after_a) / 1024, mem_kib("VmHWM:") / 1024);
+    let t = Instant::now();
+    let before = mem_kib("VmRSS:");
+    let list = crate::neo::archive::List::from_vec(ents.clone());
+    println!("PERF drive compact_list_ms={:.0} compact_list_mb={} (heap {} MB)", ms(t), (mem_kib("VmRSS:").saturating_sub(before)) / 1024, list.heap_bytes() >> 20);
+    let t = Instant::now();
+    let mut bytes = Vec::new();
+    list.write_to(&mut bytes).unwrap();
+    let wms = ms(t);
+    let t = Instant::now();
+    let back = crate::neo::archive::List::read_from(&mut bytes.as_slice()).unwrap();
+    println!("PERF drive cache_bytes_mb={} write_ms={wms:.0} read_and_check_ms={:.0}", bytes.len() >> 20, ms(t));
+    assert_eq!(back.len(), list.len());
+    drop((bytes, back));
+    let r0 = mem_kib("VmRSS:");
+    let t = Instant::now();
+    let a2 = build_tree(&list);
+    println!("PERF drive archive_tree_from_list_ms={:.0} mb={}", ms(t), mem_kib("VmRSS:").saturating_sub(r0) / 1024);
+    let r0 = mem_kib("VmRSS:");
+    let t = Instant::now();
+    let m2 = crate::ui::treemap::from_archive(&a2);
+    println!("PERF drive treemap_from_tree_ms={:.0} mb={}", ms(t), mem_kib("VmRSS:").saturating_sub(r0) / 1024);
+    assert_eq!((a2.size, m2.size), (a.size, m.size));
+    let t = Instant::now();
+    let (_, hits) = crate::neo::archive::filter_tree(&a, "file_12345", &Default::default());
+    println!("PERF drive filter_ms={:.0} hits={}", ms(t), hits.len());
+    assert!(a.size > 0 && m.size > 0);
+}
+
+/// NTFS のイメージ（`NEONOTE_NTFS_IMG`）を MFT から一覧にする時間。
+#[test]
+#[ignore]
+fn perf_ntfs_mft() {
+    let Ok(p) = std::env::var("NEONOTE_NTFS_IMG") else { return };
+    let mut f = std::fs::File::open(&p).unwrap();
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    let t = Instant::now();
+    let v = crate::neo::ntfs::list_volume(&mut f, 0, &n).unwrap();
+    println!("PERF ntfs_mft entries={} records={} ms={:.1}", v.len(), n.load(std::sync::atomic::Ordering::Relaxed), ms(t));
+}
+
+/// MFT から読んだ一覧が、マウントしたフォルダの走査（`NEONOTE_NTFS_MOUNT`）と同じか。
+#[test]
+#[ignore]
+fn ntfs_mft_matches_mount() {
+    let (Ok(img), Ok(mnt)) = (std::env::var("NEONOTE_NTFS_IMG"), std::env::var("NEONOTE_NTFS_MOUNT")) else { return };
+    let mut f = std::fs::File::open(&img).unwrap();
+    let a = crate::neo::ntfs::list_volume(&mut f, 0, &Default::default()).unwrap();
+    let t = Instant::now();
+    let b = crate::neo::archive::list_dir(std::path::Path::new(&mnt)).unwrap();
+    println!("PERF list_dir_on_fuse ms={:.1} entries={}", ms(t), b.len());
+    let strip = |v: Vec<crate::neo::archive::Entry>| v.into_iter().map(|e| (e.path, e.size)).collect::<Vec<_>>();
+    assert_eq!(strip(a), strip(b));
+}
+
+/// 名前が繰り返すドライブ（node_modules・.git・ビルドの出力のように、同じ名前のファイルが何千ものフォルダに並ぶ）の木のメモリ。
+#[test]
+#[ignore]
+fn perf_repeated_names() {
+    use crate::neo::archive::{build_tree, Entry, List};
+    let names = ["index.js", "package.json", "README.md", "LICENSE", "desktop.ini", "Thumbs.db", "main.rs", "mod.rs", "lib.rs", "Cargo.toml"];
+    let mut ents: Vec<Entry> = Vec::with_capacity(2_000_000);
+    for d in 0..200_000u64 {
+        for (k, n) in names.iter().enumerate() {
+            ents.push(Entry { path: format!("proj{}/node_modules/pkg{d}/{n}", d / 1000), is_dir: false, size: 100 + k as u64, packed: None });
+        }
+    }
+    ents.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let list = List::from_vec(ents);
+    let r0 = mem_kib("VmRSS:");
+    let t = Instant::now();
+    let a = build_tree(&list);
+    let m = crate::ui::treemap::from_archive(&a);
+    println!("PERF repeated entries={} trees_ms={:.0} trees_mb={} list_mb={}", list.len(), ms(t), mem_kib("VmRSS:").saturating_sub(r0) / 1024, list.heap_bytes() >> 20);
+    assert_eq!(a.size, m.size);
+}
+
+/// 木が確保しているバイト数（ノードの配列 + 名前）。名前は `shared` なら同じ実体を 1 度だけ、そうでなければノードごとに数える（以前の String の形）。
+fn tree_bytes(a: &crate::neo::archive::Node, m: &crate::ui::treemap::Node, shared: bool) -> usize {
+    use std::collections::HashSet;
+    let name_cost = |len: usize| (len + 16).div_ceil(16) * 16; // Arc / String の中身（確保は 16 バイト単位）
+    let mut seen: HashSet<*const u8> = HashSet::new();
+    let mut total = 0usize;
+    let mut stack = vec![a];
+    while let Some(n) = stack.pop() {
+        total += n.children.capacity() * std::mem::size_of::<crate::neo::archive::Node>();
+        if !shared || seen.insert(n.name.as_ptr()) {
+            total += name_cost(n.name.len());
+        }
+        stack.extend(n.children.iter());
+    }
+    let mut stack = vec![m];
+    while let Some(n) = stack.pop() {
+        total += n.children.capacity() * std::mem::size_of::<crate::ui::treemap::Node>();
+        if !shared || seen.insert(n.name.as_ptr()) {
+            total += name_cost(n.name.len());
+        }
+        stack.extend(n.children.iter());
+    }
+    total
+}
+
+/// 名前を分け合う前と後の、2 つの木のメモリ（ドライブ規模・名前が繰り返す形）。
+#[test]
+#[ignore]
+fn perf_tree_memory() {
+    use crate::neo::archive::{build_tree, Entry, List};
+    let names = ["index.js", "package.json", "README.md", "LICENSE", "desktop.ini", "Thumbs.db", "main.rs", "mod.rs", "lib.rs", "Cargo.toml"];
+    let mut rep: Vec<Entry> = Vec::new();
+    for d in 0..200_000u64 {
+        for (k, n) in names.iter().enumerate() {
+            rep.push(Entry { path: format!("proj{}/node_modules/pkg{d}/{n}", d / 1000), is_dir: false, size: 100 + k as u64, packed: None });
+        }
+    }
+    let uniq: Vec<Entry> = (0..2_000_000u64).map(|i| Entry { path: format!("Windows/WinSxS/amd64_component_{}_31bf3856ad364e35/sub{}/file_{i}.dll", i / 50, i % 7), is_dir: false, size: 1 + i % 4093, packed: None }).collect();
+    for (label, mut v) in [("repeated", rep), ("unique", uniq)] {
+        v.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let list = List::from_vec(v);
+        let a = build_tree(&list);
+        let m = crate::ui::treemap::from_archive(&a);
+        let (old, new) = (tree_bytes(&a, &m, false), tree_bytes(&a, &m, true));
+        println!("PERF tree_memory {label} entries={} before_mb={} after_mb={}", list.len(), old >> 20, new >> 20);
+    }
+}

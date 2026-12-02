@@ -172,7 +172,7 @@ fn place(n: &Node, r: Rect, cam: &Camera, vis: &Rect, opts: &Opts, depth: u32, p
         if !overlaps(cr, vis) || is_tiny(cr, s, opts.min) {
             continue;
         }
-        let path = if prefix.is_empty() { c.name.clone() } else { format!("{prefix}/{}", c.name) };
+        let path = if prefix.is_empty() { c.name.to_string() } else { format!("{prefix}/{}", c.name) };
         out.push(VCell { r: *cr, kind: if c.is_dir { Kind::Dir } else { Kind::File }, depth, path: path.clone(), size: c.size });
         if c.is_dir {
             // 枠は自分の短い辺の 6% まで。小さなフォルダでも、拡大すれば中が現れる。
@@ -217,7 +217,7 @@ pub fn rect_of(root: &Node, frame: Rect, path: &str, opts: &Opts) -> Option<Rect
     let mut parts = path.split('/').filter(|s| !s.is_empty()).peekable();
     parts.peek()?;
     while let Some(part) = parts.next() {
-        let i = n.children.iter().position(|c| c.name == part)?;
+        let i = n.children.iter().position(|c| &*c.name == part)?;
         let sizes: Vec<u64> = n.children.iter().map(|c| c.size).collect();
         let cr = squarify_rows(&sizes, r).get(i)?.0;
         if parts.peek().is_none() {
@@ -308,7 +308,7 @@ mod tests {
     }
 
     fn file(name: String, size: u64) -> Node {
-        Node { name, size, is_dir: false, children: Vec::new() }
+        Node { name: name.into(), size, is_dir: false, children: Vec::new() }
     }
 
     /// 重い裾野（小さいファイルが多い）を持つ、深さ `depth` の木。
@@ -318,14 +318,14 @@ mod tests {
         for i in 0..n {
             if depth > 0 && rng.below(4) == 0 {
                 let mut d = tree(rng, depth - 1, fan);
-                d.name = format!("d{i}");
+                d.name = format!("d{i}").into();
                 kids.push(d);
             } else {
                 let e = 1 + rng.below(17); // 大小の差が大きい（1 〜 2^17 バイト）
                 kids.push(file(format!("f{i}"), 1 + rng.next() % (1u64 << e)));
             }
         }
-        let mut dir = Node { name: String::new(), size: 0, is_dir: true, children: kids };
+        let mut dir = Node { name: "".into(), size: 0, is_dir: true, children: kids };
         finish(&mut dir);
         dir
     }
@@ -498,7 +498,7 @@ mod tests {
         // 大きいファイル 1 つ + 小さいファイル 10 万個。
         let mut kids = vec![file("big.bin".into(), 1_000_000_000)];
         kids.extend((0..100_000).map(|i| file(format!("s{i}"), 1 + (i % 7) as u64)));
-        let mut root = Node { name: String::new(), size: 0, is_dir: true, children: kids };
+        let mut root = Node { name: "".into(), size: 0, is_dir: true, children: kids };
         finish(&mut root);
         let cells = layout_view(&root, FRAME, &Camera::FIT, &Opts::default());
         assert!(cells.len() <= 3, "四角が多すぎる: {}", cells.len());
@@ -519,7 +519,7 @@ mod tests {
     fn folded_count_and_size_add_up() {
         // 全部が小さいと、全体が 1 つの「ほか」になり、件数と大きさが合う。
         let kids: Vec<Node> = (0..5000).map(|i| file(format!("s{i}"), 10)).collect();
-        let mut root = Node { name: String::new(), size: 0, is_dir: true, children: kids };
+        let mut root = Node { name: "".into(), size: 0, is_dir: true, children: kids };
         finish(&mut root);
         let tiny_frame = Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 };
         let cells = layout_view(&root, tiny_frame, &Camera::FIT, &Opts::default());
@@ -552,11 +552,11 @@ mod tests {
                     file(format!("f{i}"), 1 + rng.below(1 << e))
                 })
                 .collect();
-            let mut dir = Node { name: format!("d{d}"), size: 0, is_dir: true, children: files };
+            let mut dir = Node { name: format!("d{d}").into(), size: 0, is_dir: true, children: files };
             finish(&mut dir);
             kids.push(dir);
         }
-        let mut root = Node { name: String::new(), size: 0, is_dir: true, children: kids };
+        let mut root = Node { name: "".into(), size: 0, is_dir: true, children: kids };
         finish(&mut root);
         let cells = layout_view(&root, FRAME, &Camera::FIT, &Opts::default());
         assert!(cells.len() < 12_000, "四角が多すぎる: {}", cells.len());
@@ -567,17 +567,17 @@ mod tests {
         // 倍率 1 では 3 画素に満たない小さなフォルダも、拡大すれば中のファイルが出る。
         let mut kids: Vec<Node> = (0..30).map(|i| file(format!("f{i}"), 1_000_000)).collect();
         for i in 0..50 {
-            let mut d = Node { name: format!("t{i}"), size: 0, is_dir: true, children: vec![file("a.txt".into(), 600), file("b.txt".into(), 400)] };
+            let mut d = Node { name: format!("t{i}").into(), size: 0, is_dir: true, children: vec![file("a.txt".into(), 600), file("b.txt".into(), 400)] };
             finish(&mut d);
             kids.push(d);
         }
-        let mut root = Node { name: String::new(), size: 0, is_dir: true, children: kids };
+        let mut root = Node { name: "".into(), size: 0, is_dir: true, children: kids };
         finish(&mut root);
         let at_fit = layout_view(&root, FRAME, &Camera::FIT, &Opts::default());
         assert!(!at_fit.iter().any(|c| c.path == "t0" || c.path == "t0/a.txt"), "倍率 1 では描かれないはず");
         // 並べ方は倍率に依らない。描かれていなくても、位置は並べ方から分かる。
         let sizes: Vec<u64> = root.children.iter().map(|c| c.size).collect();
-        let idx = root.children.iter().position(|c| c.name == "t0").unwrap();
+        let idx = root.children.iter().position(|c| &*c.name == "t0").unwrap();
         let target = squarify_rows(&sizes, FRAME)[idx].0;
         assert!(target.w.max(target.h) / target.w.min(target.h) < 4.0, "前提: 細長い帯ではない");
         assert!(target.w < 3.0 && target.h < 3.0, "前提: 倍率 1 では 3 画素に満たない");
@@ -592,7 +592,7 @@ mod tests {
     fn a_dominant_file_leaves_a_sliver_that_focus_cannot_fit() {
         // 1 つが全体のほとんどだと、残りは細長い帯になる（squarified の性質）。focus は帯の全体を映す倍率にするので、
         // 倍率が上がらない。帯の中を見るにはホイールで拡大する。画面側で扱いを決める材料として、事実をテストに残す。
-        let mut root = Node { name: String::new(), size: 0, is_dir: true, children: vec![file("big".into(), 20_000_000), file("small".into(), 1000)] };
+        let mut root = Node { name: "".into(), size: 0, is_dir: true, children: vec![file("big".into(), 20_000_000), file("small".into(), 1000)] };
         finish(&mut root);
         let rows = squarify_rows(&[20_000_000, 1000], FRAME);
         let sliver = rows[1].0;

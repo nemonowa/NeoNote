@@ -83,7 +83,7 @@ pub struct State {
     /// 境目を掴んでドラッグしている。
     pub resizing: bool,
     /// フォルダ・zip の中身の木（あればツリーマップを描く）。
-    pub tree: Option<treemap::Node>,
+    pub tree: Option<std::rc::Rc<treemap::Node>>,
     /// 並べた四角と、並べたときの枠（枠が変わったら全体に戻して並べ直す）。
     cells: Vec<mapview::VCell>,
     cells_for: (i32, i32, i32, i32),
@@ -149,7 +149,13 @@ const THUMB_MIN: f64 = 12.0;
 
 impl State {
     /// 木を差し替える（並べ直しは次に描くとき）。拡大は全体に戻る。
-    pub fn set_tree(&mut self, tree: Option<treemap::Node>) {
+    pub fn set_tree(&mut self, tree: Option<std::rc::Rc<treemap::Node>>) {
+        // 同じ木（作り直していない）なら、並べ方・倍率・プレビューをそのまま使う（数百万項目の並べ直しを避ける）
+        if let (Some(a), Some(b)) = (&self.tree, &tree) {
+            if std::rc::Rc::ptr_eq(a, b) {
+                return;
+            }
+        }
         self.tree = tree;
         self.cells.clear();
         self.cells_for = (0, 0, 0, 0);
@@ -307,7 +313,7 @@ impl State {
 
 /// 木の中の `path`（`/` 区切り）の節。
 fn tree_node<'a>(root: &'a treemap::Node, path: &str) -> Option<&'a treemap::Node> {
-    path.split('/').filter(|s| !s.is_empty()).try_fold(root, |n, part| n.children.iter().find(|c| c.name == part))
+    path.split('/').filter(|s| !s.is_empty()).try_fold(root, |n, part| n.children.iter().find(|c| &*c.name == part))
 }
 
 fn frame_of(r: (i32, i32, i32, i32)) -> treemap::Rect {
@@ -988,7 +994,7 @@ mod tests {
             }
         }
         let mut st = State::default();
-        st.set_tree(Some(treemap::build(&ents)));
+        st.set_tree(Some(std::rc::Rc::new(treemap::build(&ents))));
         st.ensure_cells((10, 20, 300, 200));
         st
     }

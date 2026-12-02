@@ -1,10 +1,12 @@
 // フォルダ・zip の中身を、大きさに比例した面積の四角で描く（WizTree のツリーマップ）。
 // フォルダは入れ子の枠、ファイルは拡張子ごとの色。並べ方は squarified（細長くなりにくい）。
-use crate::neo::archive::Entry;
+#[allow(unused_imports)]
+use crate::neo::archive::{Entry, Listing};
 
 #[derive(Debug, Default)]
 pub struct Node {
-    pub name: String,
+    /// 名前（一覧の木と同じ実体を分け合う）。
+    pub name: std::sync::Arc<str>,
     pub size: u64,
     pub is_dir: bool,
     pub children: Vec<Node>,
@@ -12,42 +14,22 @@ pub struct Node {
 
 /// 一覧から木を作る（フォルダの大きさは中のファイルの合計）。子は大きい順。
 /// 子の探しは名前の HashMap（兄弟が何万あっても 1 回あたり一定の時間）。
-pub fn build(entries: &[Entry]) -> Node {
-    // 平らな配列に作ってから木にする（所有権の取り回しを避ける）。lookup[i] は i 番のフォルダの「名前 → 子の番号」
-    struct Slot<'a> {
-        name: &'a str,
-        size: u64,
-        is_dir: bool,
-        kids: Vec<usize>,
-    }
-    let mut slots = vec![Slot { name: "", size: 0, is_dir: true, kids: Vec::new() }];
-    let mut lookup: Vec<std::collections::HashMap<&str, usize>> = vec![Default::default()];
-    for e in entries.iter().filter(|e| !e.is_dir) {
-        let mut parts = e.path.split('/').filter(|s| !s.is_empty()).peekable();
-        let mut cur = 0usize;
-        while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                let i = slots.len();
-                slots.push(Slot { name: part, size: e.size, is_dir: false, kids: Vec::new() });
-                lookup.push(Default::default());
-                slots[cur].kids.push(i);
-            } else if let Some(&i) = lookup[cur].get(part) {
-                cur = i;
-            } else {
-                let i = slots.len();
-                slots.push(Slot { name: part, size: 0, is_dir: true, kids: Vec::new() });
-                lookup.push(Default::default());
-                slots[cur].kids.push(i);
-                lookup[cur].insert(part, i);
-                cur = i;
-            }
+#[cfg(test)]
+pub fn build<L: Listing + ?Sized>(entries: &L) -> Node {
+    from_archive(&crate::neo::archive::build_tree(entries))
+}
+
+/// 一覧の木（`archive::build_tree`）から作る。名前は写さず分け合い、パスを読み直さない（作り直しより速く、メモリも少ない）。
+/// 大きさ 0 のファイル（面積を持たない）と、中が空のフォルダは入れない。子は大きい順。
+pub fn from_archive(a: &crate::neo::archive::Node) -> Node {
+    fn copy(a: &crate::neo::archive::Node) -> Option<Node> {
+        if !a.is_dir {
+            return (a.size > 0).then(|| Node { name: a.name.clone(), size: a.size, is_dir: false, children: Vec::new() });
         }
+        let children: Vec<Node> = a.children.iter().filter_map(copy).collect();
+        (!children.is_empty()).then(|| Node { name: a.name.clone(), size: 0, is_dir: true, children })
     }
-    fn make(slots: &[Slot], i: usize) -> Node {
-        let s = &slots[i];
-        Node { name: s.name.to_string(), size: s.size, is_dir: s.is_dir, children: s.kids.iter().map(|&k| make(slots, k)).collect() }
-    }
-    let mut root = make(&slots, 0);
+    let mut root = copy(a).unwrap_or(Node { name: a.name.clone(), size: 0, is_dir: true, children: Vec::new() });
     finish(&mut root);
     root
 }
@@ -56,6 +38,7 @@ fn finish(n: &mut Node) -> u64 {
     if n.is_dir {
         n.size = n.children.iter_mut().map(finish).sum();
         n.children.retain(|c| c.size > 0);
+        n.children.shrink_to_fit(); // 除いた分の場所を返す
         n.children.sort_by(|a, b| b.size.cmp(&a.size));
     }
     n.size
@@ -153,7 +136,7 @@ fn place(n: &Node, r: Rect, pad: f64, min: f64, depth: u32, prefix: &str, out: &
         if cr.w < min || cr.h < min {
             continue;
         }
-        let path = if prefix.is_empty() { c.name.clone() } else { format!("{prefix}/{}", c.name) };
+        let path = if prefix.is_empty() { c.name.to_string() } else { format!("{prefix}/{}", c.name) };
         out.push(Cell { r: cr, is_dir: c.is_dir, depth, path: path.clone(), size: c.size });
         if c.is_dir {
             let inner = Rect { x: cr.x + pad, y: cr.y + pad, w: cr.w - 2.0 * pad, h: cr.h - 2.0 * pad };
@@ -199,9 +182,9 @@ mod tests {
     fn folder_size_is_sum_and_children_sorted() {
         let t = build(&[e("a/", 0), e("a/x.txt", 10), e("a/y.png", 30), e("b.txt", 5)]);
         assert_eq!(t.size, 45);
-        assert_eq!(t.children[0].name, "a");
+        assert_eq!(&*t.children[0].name, "a");
         assert_eq!(t.children[0].size, 40);
-        assert_eq!(t.children[0].children[0].name, "y.png");
+        assert_eq!(&*t.children[0].children[0].name, "y.png");
     }
 
     #[test]
@@ -243,8 +226,8 @@ mod tests {
     fn build_merges_same_named_folders_and_handles_odd_paths() {
         let t = build(&[e("a/b/x", 1), e("a/y", 2), e("a/b/z", 3), e("a//w", 4), e("/top", 5), e("a/b/", 0)]);
         assert_eq!(t.size, 15);
-        let a = t.children.iter().find(|c| c.name == "a").unwrap();
-        assert_eq!(a.children.iter().filter(|c| c.name == "b").count(), 1);
+        let a = t.children.iter().find(|c| &*c.name == "a").unwrap();
+        assert_eq!(a.children.iter().filter(|c| &*c.name == "b").count(), 1);
         assert_eq!(a.size, 10);
     }
 }
