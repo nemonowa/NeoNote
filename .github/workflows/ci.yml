@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-2022, macos-latest]
+        # windows-latest の Visual Studio 18（MSVC 14.52）では FLTK の copysign が組み込み関数とぶつかってビルドできないので、VS 2022 に固定する
     steps:
       - uses: actions/checkout@v4
 
