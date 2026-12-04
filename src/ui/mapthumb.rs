@@ -1,5 +1,6 @@
 // 面積図の画像のファイルの四角に出す、縮めた画像（サムネイル）。
-// 読み込みと画像の解読・縮小は裏のスレッド 1 本で行い（GUI を止めない）、できた物を画面側が受け取って描く。
+// 読み込みと FLTK を使わない解読・縮小は裏のスレッド 1 本で行い（GUI を止めない）、できた物を画面側が受け取って描く。
+// FLTK の画像（png・jpg・gif・bmp・svg）は画面のスレッド以外で扱うと記憶を壊して落ちるので、バイト列のまま画面側へ渡して解読する。
 // 縮めた画像は長い辺を `THUMB_MAX` 画素までにしてメモリだけに置き、上限を超えたら使われていない物から捨てる。
 // 文書（木）が替わったら世代を進め、古い頼みは裏で捨てる。
 use crate::neo::archive;
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 縮めた画像の長い辺の上限（画素）。
 pub const THUMB_MAX: usize = 256;
@@ -19,6 +21,8 @@ pub const FILE_MAX: u64 = 32 << 20;
 pub const CACHE_BYTES: usize = 64 << 20;
 /// 同時に頼んでおく数の上限（描くたびに、大きく見えている物から頼む）。
 pub const IN_FLIGHT: usize = 24;
+/// 画面のスレッドで 1 回の受け取りに FLTK の解読へ使う時間の上限（最低 1 枚は解読する）。
+const DECODE_BUDGET: Duration = Duration::from_millis(12);
 
 /// どこから読むか。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +115,7 @@ pub fn fit_rect(iw: usize, ih: usize, (x, y, w, h): (i32, i32, i32, i32)) -> Opt
     Some((x + (w - dw) / 2, y + (h - dh) / 2, dw, dh))
 }
 
-/// 画像のバイト列を解読して縮める（裏のスレッドで呼ぶ）。`name` の拡張子も見る（印の無い tga・svg のため）。読めなければ None。
+/// 画像のバイト列を解読して縮める（FLTK を使うので画面のスレッドで呼ぶ）。`name` の拡張子も見る（印の無い tga・svg のため）。読めなければ None。
 pub fn decode_named(bytes: &[u8], name: &str) -> Option<Pixels> {
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
     let p = if crate::neo::imagefile::sniff(bytes).is_some() {
@@ -227,8 +231,31 @@ fn video_frame(src: &Source, rel: &str) -> Option<Pixels> {
     Some(downscale(&f.rgba, f.w, f.h, THUMB_MAX))
 }
 
+/// 裏のスレッドでの結果。
+enum Got {
+    /// 縮めた画像（読めなかった物は None）。
+    Pixels(Option<Pixels>),
+    /// FLTK での解読が要るバイト列（画面のスレッドで解読する）。
+    Raw(Vec<u8>),
+}
+
+/// 裏のスレッドで、FLTK を使わずにできる所まで進める。
+fn work(src: &Source, rel: &str) -> Got {
+    if let Some(p) = video_frame(src, rel) {
+        return Got::Pixels(Some(p));
+    }
+    let Some(bytes) = src.read(rel) else { return Got::Pixels(None) };
+    if crate::neo::imagefile::sniff(&bytes).is_none() {
+        let ext = rel.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+        if let Some(r) = crate::neo::imgdecode::decode(&bytes, &ext) {
+            return Got::Pixels(Some(downscale(&r.data, r.w, r.h, THUMB_MAX)));
+        }
+    }
+    Got::Raw(bytes)
+}
+
 type Request = (u64, Arc<Source>, String);
-type Done = (u64, String, Option<Pixels>);
+type Done = (u64, String, Got);
 
 /// 縮めた画像の読み込みと、置き場所（画面のスレッドで使う）。
 pub struct Thumbs {
@@ -236,6 +263,8 @@ pub struct Thumbs {
     gen: Arc<AtomicU64>,
     tx: Option<Sender<Request>>,
     rx: Option<Receiver<Done>>,
+    /// 届いたが、まだ画面のスレッドで解読していない物。
+    raw: std::collections::VecDeque<(String, Vec<u8>)>,
     asked: HashSet<String>,
     /// 道筋 → (画像。読めなかった物は None, 最後に使った順)
     map: HashMap<String, (Option<RgbImage>, u64)>,
@@ -245,7 +274,7 @@ pub struct Thumbs {
 
 impl Default for Thumbs {
     fn default() -> Self {
-        Thumbs { source: None, gen: Arc::new(AtomicU64::new(0)), tx: None, rx: None, asked: HashSet::new(), map: HashMap::new(), tick: 0, bytes: 0 }
+        Thumbs { source: None, gen: Arc::new(AtomicU64::new(0)), tx: None, rx: None, raw: Default::default(), asked: HashSet::new(), map: HashMap::new(), tick: 0, bytes: 0 }
     }
 }
 
@@ -255,6 +284,7 @@ impl Thumbs {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.source = source.map(Arc::new);
         self.asked.clear();
+        self.raw.clear();
         self.map.clear();
         self.bytes = 0;
     }
@@ -283,8 +313,7 @@ impl Thumbs {
                     if g != gen.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let px = video_frame(&src, &rel).or_else(|| src.read(&rel).and_then(|b| decode_named(&b, &rel)));
-                    if dtx.send((g, rel, px)).is_err() {
+                    if dtx.send((g, rel.clone(), work(&src, &rel))).is_err() {
                         break;
                     }
                 }
@@ -307,11 +336,27 @@ impl Thumbs {
             }
         }
         let now = self.gen.load(Ordering::SeqCst);
-        let mut any = false;
-        for (g, rel, px) in got {
+        let mut done = Vec::new();
+        for (g, rel, r) in got {
             if g != now {
                 continue;
             }
+            match r {
+                Got::Pixels(px) => done.push((rel, px)),
+                Got::Raw(b) => self.raw.push_back((rel, b)),
+            }
+        }
+        // FLTK での解読はここ（画面のスレッド）で。時間を区切り、残りは次に描く時へ回す
+        let start = Instant::now();
+        while let Some((rel, b)) = self.raw.pop_front() {
+            let px = decode_named(&b, &rel);
+            done.push((rel, px));
+            if start.elapsed() >= DECODE_BUDGET {
+                break;
+            }
+        }
+        let mut any = false;
+        for (rel, px) in done {
             self.asked.remove(&rel);
             let img = px.and_then(|p| {
                 let cost = p.rgba.len();

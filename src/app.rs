@@ -4,7 +4,7 @@
 // タブ: 文書ごとの状態は Doc に持ち、Ui は文書の一覧と「いま表示している文書」を持つ。
 // 検索バー（常駐）・タブの並べ替え・セッション復元: 設計書の「検索バー」「タブの並べ替え」「セッション復元」の節を参照。
 use crate::neo::archive::Listing as _;
-use crate::neo::{unsaved, archive, backup, datapack, lineops, textcomp, extfs, ipc, audiometa, book, nbt, nbtedit::{self, Seg}, region, doctext, htmlview, imgmeta, peek, imagefile, pdftext, markdown, code, config, document::{self, Mode}, dropped, encoding::Encoding, eol::{self, Eol}, goto, hex, history::{self, History}, indent, json, mcfunction, mcheader, pathlog, zoom, recent, replace, selection, sheet, viewmode, viewstate};
+use crate::neo::{unsaved, archive, backup, datapack, lineops, textcomp, extfs, ipc, audiometa, book, nbt, nbtedit::{self, Seg}, region, doctext, htmlview, imgmeta, peek, imagefile, pdftext, markdown, code, config, document::{self, Mode}, dropped, encoding::Encoding, eol::{self, Eol}, goto, hex, term, history::{self, History}, indent, json, mcfunction, mcheader, pathlog, zoom, recent, replace, selection, sheet, viewmode, viewstate};
 use crate::ui::{confirm, menu::{self, Action}, nbttree::NbtTree, peekwin, searchbar::{self, FindCmd, SearchBar}, sidepanel::{self, SidePanel}, skin, tabs::{self, TabCmd, TabInfo}, toolbar, treemap};
 use crate::{dev, log, platform, ui::theme::{self, *}};
 use fltk::{
@@ -46,8 +46,6 @@ const LOADED_FONT_SLOT: i32 = 16;
 /// Run In CMD を実行前に確認するか。設計上の決定は「確認なし」（Java 版と同じ）。
 /// 確認を入れたくなったら true にするだけでよい。
 const CONFIRM_RUN_CMD: bool = false;
-/// ダイアログに出す出力の上限（文字数）。
-const RUN_OUTPUT_LIMIT: usize = 4000;
 /// Enable Auto Save が有効なときに、未保存のファイルを自動で上書き保存する間隔（秒）。
 const AUTOSAVE_SECS: f64 = 30.0;
 /// 未保存の変更の控え（neo/unsaved.rs）を書き直す間隔（秒）。終了時にも書く。変わっていなければ書かない。
@@ -192,7 +190,9 @@ enum Msg {
     /// 大きな文書の残りを、少しずつ足す（文書の id）。
     AppendTail(u64),
     /// 新しい版の確認の結果（最新のリリース、または失敗の理由）。
-    UpdateChecked(Result<crate::neo::update::Latest, String>),
+    UpdateChecked(bool, Result<crate::neo::update::Latest, String>),
+    /// 新しい版を落として入れ替え終えた（起動し直す exe）か、失敗の理由。
+    UpdateReady(Result<PathBuf, String>),
     /// 面積図の四角にマウスが乗った・押された（None は離れた）。true は押した（zip の中の文字も読む）。
     SidePeek(Option<(String, bool)>, bool),
     /// メインの面積図で、最大まで寄ったファイルをダブルクリックした（開く）。
@@ -208,7 +208,8 @@ enum Msg {
     /// ウィンドウの大きさが変わった（タブの幅を合わせ直す）。
     Resized,
     /// Run In CMD の結果（バックグラウンドで実行して戻ってくる）。
-    Ran(Result<String, String>),
+    /// コマンドの結果（出したタブ。None は Run から＝新しいタブを作る, コマンド, 実行したフォルダ, 出力）。
+    Ran(Option<u64>, String, PathBuf, Result<String, String>),
     /// 設定ファイル（config.txt）をエディタで保存した。内容を読み直して反映する。
     ConfigSaved,
     /// pdf の文字の取り出し結果（文書の id, ページごとの文字）。
@@ -347,6 +348,10 @@ struct Doc {
     /// docx / odt / pptx / odp / epub の Preview 用に読んだ文字（None は未取得か取得中）。
     doc_text: RefCell<Option<Result<doctext::Text, String>>>,
     doc_busy: Cell<bool>,
+    /// Run の結果のタブ（ターミナルのように 1 行ずつ実行できる）なら、そのフォルダと実行中か。ふつうの文書は None。
+    term: RefCell<Option<(PathBuf, bool)>>,
+    /// 新しい版の知らせのタブなら、そのリリース（押せる「更新する／更新しない」を持つ）。ふつうの文書は None。
+    update: RefCell<Option<crate::neo::update::Latest>>,
     /// フォルダ・zip を開いている文書の一覧（Preview に出す。None はふつうの文書）。
     /// 一覧（詰めた形。複製せずに読込のスレッド・検索のスレッドと分け合う）。
     archive: RefCell<Option<std::sync::Arc<archive::List>>>,
@@ -508,6 +513,8 @@ struct Ui {
     /// このウィンドウがタブの組を config.txt の session に書く役か。引数なしで起動したウィンドウだけ。
     /// ゲームのドロップで起動した（引数ありの）ウィンドウは、保存済みのセッションに触れない。
     session_owner: bool,
+    /// 新しい版を落としている最中か（二重に押されても 1 回だけ）。
+    updating: Cell<bool>,
     /// ほかの起動と連絡する待ち受け（持っている間、ファイルを渡される・タブを移される）。
     ipc: RefCell<Option<ipc::Server>>,
     /// 閉じたタブのファイル（新しい順。Ctrl+Shift+T で開き直す。最大 CLOSED_MAX 件）。
@@ -544,6 +551,34 @@ fn shown_image(p: &Path) -> PathBuf {
         return p.to_path_buf();
     }
     out
+}
+
+/// 新しい版の exe を落とし、いまの exe と入れ替える（Windows。裏のスレッドで呼ぶ）。入れ替えた exe の道筋を返す。
+/// 動いている exe は消せないが名前は変えられるので、いまの物を `.exe.old` にずらしてから置く（`.old` は次の起動で消す）。
+fn install_update(url: &str) -> Result<PathBuf, String> {
+    use crate::neo::update;
+    use std::io::Read;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (new, old) = (update::new_exe_path(&exe), update::old_exe_path(&exe));
+    platform::download_release(url, &new).map_err(|e| e.to_string())?;
+    // 落とした物が exe か（途中で切れた・別の物を受け取った時は入れ替えない）
+    let mut head = [0u8; 2];
+    let is_exe = std::fs::metadata(&new).is_ok_and(|m| m.len() > 1 << 20) && std::fs::File::open(&new).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"MZ";
+    if !is_exe {
+        let _ = std::fs::remove_file(&new);
+        return Err(crate::lang::tr("落としたファイルが正しくありません", "The downloaded file is not valid").to_string());
+    }
+    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::rename(&exe, &old) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&new, &exe) {
+        let _ = std::fs::rename(&old, &exe); // 元に戻す
+        let _ = std::fs::remove_file(&new);
+        return Err(e.to_string());
+    }
+    Ok(exe)
 }
 
 fn image_size(p: &Path) -> Option<(i32, i32)> {
@@ -788,6 +823,8 @@ impl Ui {
             book_busy: Cell::new(false),
             doc_text: RefCell::new(None),
             doc_busy: Cell::new(false),
+            term: RefCell::new(None),
+            update: RefCell::new(None),
             archive: RefCell::new(None),
             map_tree: RefCell::new(None),
             arch_tree: RefCell::new(None),
@@ -1421,7 +1458,7 @@ impl Ui {
         let mut entries = Vec::new();
         for d in self.docs.borrow().iter() {
             let st = d.st.borrow();
-            if !st.dirty || st.loading || st.hex || d.buf.length() as usize > unsaved::MAX_TEXT {
+            if !st.dirty || st.loading || st.hex || d.term.borrow().is_some() || d.update.borrow().is_some() || d.buf.length() as usize > unsaved::MAX_TEXT {
                 continue;
             }
             entries.push(unsaved::Entry { path: st.path.clone(), text: d.buf.text() });
@@ -1630,6 +1667,8 @@ impl Ui {
         match peer.adopt(&tab) {
             Ok(()) => {
                 log::info(TAG, &format!("tab moved to pid {}", peer.pid));
+                // 前面を取る権利は操作しているこちらにあるので、渡した相手の窓をこちらから前に出す
+                platform::bring_process_window_to_front(peer.pid);
                 self.remove_doc(id); // 確認なし（変更は相手へ渡した）。最後のタブなら、このウィンドウは閉じる
                 self.backup_unsaved(false);
             }
@@ -1776,7 +1815,7 @@ impl Ui {
                 if loaded.truncated {
                     log::warn(TAG, "HEX: 上限を超えたため先頭だけ読みました（保存は無効）");
                     let mib = hex::MAX_BYTES / 1024 / 1024;
-                    confirm::alert(&if crate::lang::is_en() { format!("The file is large, so only the first {mib} MiB is shown in HEX.\nSaving is disabled for this file so it is not damaged.") } else { format!("ファイルが大きいため、先頭の {mib} MiB だけを HEX で表示しています。\n壊さないよう、このファイルへの保存は無効です。") });
+                    self.flash(&if crate::lang::is_en() { format!("Large file: showing the first {mib} MiB in HEX (saving is disabled)") } else { format!("大きいファイルのため、先頭の {mib} MiB だけを HEX で表示（保存は無効）") });
                 }
             }
             Err(msg) => {
@@ -1930,6 +1969,10 @@ impl Ui {
     /// 閉じると本当に失う変更があるか。名前の無いタブは空白だけなら無い。
     /// ファイルのタブは、保存したときに書かれる中身が今のファイルと同じなら無い（打ってから元に戻したなど）。
     fn would_lose(&self, d: &Doc) -> bool {
+        // ターミナルのタブと新しい版の知らせのタブは、閉じても失って困る物ではない（保存を聞かない）
+        if d.term.borrow().is_some() || d.update.borrow().is_some() {
+            return false;
+        }
         let st = d.st.borrow();
         if !st.dirty {
             return false;
@@ -2046,7 +2089,7 @@ impl Ui {
         let en = crate::lang::is_en();
         let Some(path) = self.doc().st.borrow().path.clone() else { return };
         let Some((rgba, w, h)) = std::fs::read(&path).ok().and_then(|b| crate::ui::mapthumb::decode_full(&b)).map(|p| (p.rgba, p.w, p.h)) else {
-            confirm::alert(crate::lang::tr("画像を読めませんでした。", "Could not read the image."));
+            self.flash(crate::lang::tr("画像を読めませんでした", "Could not read the image"));
             return;
         };
         // 1. 枚数（縦横比に近い既定を勧める）
@@ -2054,7 +2097,7 @@ impl Ui {
         let prompt = if en { format!("Number of maps (columns x rows, up to {0}x{0}). The image is {w}x{h}.", mapart::MAX_TILES) } else { format!("地図の枚数（横x縦、{0}x{0} まで）。画像は {w}×{h}。", mapart::MAX_TILES) };
         let Some(tiles) = dialog::input_default(&prompt, &suggest) else { return };
         let Some((cols, rows)) = mapart::parse_tiles(&tiles) else {
-            confirm::alert(crate::lang::tr("枚数は「2x1」のように書いてください。", "Write the number of maps like \"2x1\"."));
+            self.flash(crate::lang::tr("枚数は「2x1」のように書いてください", "Write the number of maps like \"2x1\""));
             return;
         };
         // 2. 減色
@@ -2066,7 +2109,7 @@ impl Ui {
         // 3. 番号
         let Some(first) = dialog::input_default(crate::lang::tr("最初の地図の番号（map_番号.dat。使っていない番号にする）", "First map number (map_N.dat; use an unused number)"), "0") else { return };
         let Some(first) = first.trim().parse::<i32>().ok().filter(|n| *n >= 0) else {
-            confirm::alert(crate::lang::tr("番号は 0 以上の数で書いてください。", "Write a number of 0 or more."));
+            self.flash(crate::lang::tr("番号は 0 以上の数で書いてください", "Write a number of 0 or more"));
             return;
         };
         // 4. 保存先（ワールドの data フォルダ）
@@ -2098,11 +2141,11 @@ impl Ui {
         app::copy(&cmds);
         let last = first + count as i32 - 1;
         let msg = if en {
-            format!("Saved map_{first}.dat to map_{last}.dat ({cols}x{rows}, left to right, top to bottom).\nThe /give commands were copied to the clipboard.\nSave the files in the world's data folder while the world is closed.")
+            format!("Saved map_{first}.dat to map_{last}.dat ({cols}x{rows}); /give commands copied (place them while the world is closed)")
         } else {
-            format!("map_{first}.dat〜map_{last}.dat を保存しました（{cols}x{rows}。左上から右へ、上の段から順）。\n渡すコマンド（/give）をクリップボードへ写しました。\nワールドを閉じた状態で、ワールドの data フォルダへ置いてください。")
+            format!("map_{first}.dat〜map_{last}.dat を保存（{cols}x{rows}）。/give をクリップボードへ写しました（ワールドを閉じて置く）")
         };
-        confirm::message(&msg);
+        self.flash(&msg);
     }
 
     fn open_meta(self: &Rc<Self>) {
@@ -2890,9 +2933,8 @@ impl Ui {
             Some(Seg::Index(i)) => format!("[{i}]"),
             None => return,
         };
-        if confirm::choice(&if crate::lang::is_en() { format!("Delete \"{label}\"? (You can undo this.)") } else { format!("「{label}」を消しますか？（元に戻すで戻せます）") }, crate::lang::tr("キャンセル", "Cancel"), crate::lang::tr("消す", "Delete"), "") != Some(1) {
-            return;
-        }
+        // 元に戻すで戻せるので確かめずに消し、知らせの欄に出す
+        self.flash(&if crate::lang::is_en() { format!("Deleted \"{label}\" (Undo to restore)") } else { format!("「{label}」を消しました（元に戻すで戻せます）") });
         self.edit_nbt(|root| {
             nbtedit::remove(root, &path);
             let mut parent = path.clone();
@@ -3834,7 +3876,7 @@ impl Ui {
             Action::NextTab => self.activate_relative(1),
             Action::PrevTab => self.activate_relative(-1),
             Action::OpenHomePage => self.open_site(platform::HOMEPAGE),
-            Action::CheckUpdate => self.check_update(),
+            Action::CheckUpdate => self.check_update(false),
             Action::MakeShortcut => self.make_shortcut(),
             Action::OpenRecent => self.recent_menu(),
             Action::OpenConfig => self.open_config(),
@@ -3926,15 +3968,20 @@ impl Ui {
         }
     }
 
-    /// ツールバー右の余白に短い通知を出し、少ししたら消す。ダイアログは出さない。
+    /// ツールバー右の余白（知らせの欄）に短い通知を出し、少ししたら消す。ダイアログは出さない。
+    /// 長い文ほど長く出す（1.8〜8 秒）。後から出した物が前の物を消さないよう、同じ文の時だけ消す。
     fn flash(&self, msg: &str) {
         let mut g = self.gap.clone();
         g.set_label(msg);
         g.redraw();
         let mut g2 = self.gap.clone();
-        app::add_timeout3(1.8, move |_| {
-            g2.set_label("");
-            g2.redraw();
+        let shown = msg.to_string();
+        let secs = (msg.chars().count() as f64 * 0.08).clamp(1.8, 8.0);
+        app::add_timeout3(secs, move |_| {
+            if g2.label() == shown {
+                g2.set_label("");
+                g2.redraw();
+            }
         });
     }
 
@@ -3975,8 +4022,8 @@ impl Ui {
         let (cl, wl, ll) = if crate::lang::is_en() { ("Chars", "Words", "Lines") } else { ("文字数", "単語数", "行数") };
         // 全体の行数は行番号と同じ数え方（末尾の改行の後ろの空の行も 1 行）。右端の欄の Lines と合わせる
         let lines = if whole { d.buf.count_lines(0, d.buf.length()) as usize + 1 } else { text.lines().count() };
-        confirm::message(&format!(
-            "{cl}{scope}: {}\n{wl}{scope}: {}\n{ll}{scope}: {}",
+        self.flash(&format!(
+            "{cl}{scope}: {}  {wl}: {}  {ll}: {}",
             document::char_count(&text),
             document::word_count(&text),
             lines
@@ -4165,6 +4212,8 @@ impl Ui {
             Self::syntax(mix(color_text(), (240, 110, 110), 80), font, size),
             // 'J' 確実な誤り: 色は変えずに下線だけ
             StyleTableEntryExt { color: rgb(mix(color_text(), (240, 80, 80), 70)), font, size, attr: TextAttr::Underline, bgcolor: rgb(color_main()) },
+            // 'K' 押せる文字（新しい版の知らせの「更新する／更新しない」）: 強調の色で下線
+            StyleTableEntryExt { color: rgb(color_accent()), font, size, attr: TextAttr::Underline, bgcolor: rgb(color_main()) },
         ]
     }
 
@@ -4385,7 +4434,8 @@ impl Ui {
         let d = self.doc();
         let path = d.st.borrow().path.clone();
         let syntax = code::has_syntax(path.as_deref()) && !d.st.borrow().hex;
-        if needle.is_empty() && !syntax {
+        let has_links = d.update.borrow().is_some();
+        if needle.is_empty() && !syntax && !has_links {
             if let Some(sb) = d.sbuf.borrow().as_ref() {
                 let mut sb = sb.clone();
                 sb.set_text(&"A".repeat(d.buf.length() as usize));
@@ -4399,6 +4449,11 @@ impl Ui {
             self.search_hits(&text, needle, smart)
         };
         let mut styles = if syntax { code::syntax_styles(path.as_deref(), &text) } else { None }.unwrap_or_else(|| vec![b'A'; text.len()]);
+        if has_links {
+            for (s, e, _) in crate::neo::update::links(&text, crate::lang::is_en()) {
+                styles[s..e].fill(b'K');
+            }
+        }
         for &(s, e) in &hits {
             styles[s..e].fill(b'B');
         }
@@ -4526,7 +4581,7 @@ impl Ui {
             self.archive_find(false);
             return;
         }
-        let syntax = code::has_syntax(d.st.borrow().path.as_deref());
+        let syntax = code::has_syntax(d.st.borrow().path.as_deref()) || d.update.borrow().is_some();
         if (needle.is_empty() && !syntax) || d.buf.length() > LIVE_COUNT_LIMIT {
             return;
         }
@@ -4815,12 +4870,69 @@ impl Ui {
             }
         }
         log::info(TAG, &format!("run: {} 文字", sel.chars().count()));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.spawn_shell(None, sel, cwd);
+    }
+
+    /// コマンドを裏で 1 回だけ実行し、結果を Ran で受け取る（シェルは常駐させない。入力は渡さない）。
+    fn spawn_shell(&self, id: Option<u64>, cmd: String, cwd: PathBuf) {
         let tx = self.tx;
         thread::spawn(move || {
-            let r = platform::run_shell(&sel).map_err(|e| e.to_string());
-            tx.send(Msg::Ran(r));
+            let r = platform::run_shell(&cmd, &cwd).map_err(|e| e.to_string());
+            tx.send(Msg::Ran(id, cmd, cwd, r));
             app::awake();
         });
+    }
+
+    /// ターミナルのタブで Enter: 最後の行にいれば、その行のコマンドを実行する。それ以外の行ならふつうの改行（false）。
+    fn term_enter(self: &Rc<Self>, d: &Rc<Doc>) -> bool {
+        let Some((cwd, busy)) = d.term.borrow().clone() else { return false };
+        let mut buf = d.buf.clone();
+        let caret = self.editor.insert_position().max(0);
+        let len = buf.length();
+        if buf.line_end(caret) != len {
+            return false;
+        }
+        if busy {
+            self.flash(crate::lang::tr("実行中です（終わると次の入力行が出ます）", "Running (the next prompt appears when it ends)"));
+            return true;
+        }
+        let line = buf.text_range(buf.line_start(len), len).unwrap_or_default();
+        let cmd = term::command_of(&line, &cwd);
+        if cmd.is_empty() {
+            buf.append(&format!("\n{}", term::prompt(&cwd)));
+        } else if let Some(target) = term::cd_target(&cmd) {
+            // cd はシェルに渡さず、このタブのフォルダを替える
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+            let (msg, next) = match target {
+                None => (format!("{}\n", cwd.display()), cwd.clone()),
+                Some(t) => match term::resolve_cd(&cwd, &t, home.as_deref()) {
+                    Ok(p) => (String::new(), p),
+                    Err(t) => (if crate::lang::is_en() { format!("Folder not found: {t}\n") } else { format!("フォルダが見つかりません: {t}\n") }, cwd.clone()),
+                },
+            };
+            buf.append(&format!("\n{msg}{}", term::prompt(&next)));
+            *d.term.borrow_mut() = Some((next, false));
+        } else {
+            buf.append("\n");
+            *d.term.borrow_mut() = Some((cwd.clone(), true));
+            log::info(TAG, &format!("run (terminal): {} 文字", cmd.chars().count()));
+            self.spawn_shell(Some(d.id), cmd, cwd);
+        }
+        self.term_to_end(d);
+        true
+    }
+
+    /// ターミナルのタブのカーソルを末尾へ（いま出ているタブなら見える所まで送る）。
+    fn term_to_end(&self, d: &Doc) {
+        if self.doc().id != d.id {
+            return;
+        }
+        let end = d.buf.length();
+        let mut ed = self.editor.clone();
+        ed.set_insert_position(end);
+        ed.show_insert_position();
+        self.recount();
     }
 
     fn run_failed(&self, e: &str) {
@@ -4828,20 +4940,34 @@ impl Ui {
         confirm::alert(&if crate::lang::is_en() { format!("NeoErrorCode:250 | FallbackCrash - An exception occurred while running the command: {e}") } else { format!("NeoErrorCode:250 | FallbackCrash - コマンド実行中に例外が発生しました: {e}") });
     }
 
-    fn on_ran(&self, result: Result<String, String>) {
-        match result {
-            Ok(out) => {
-                let mut shown: String = out.chars().take(RUN_OUTPUT_LIMIT).collect();
-                if out.chars().count() > RUN_OUTPUT_LIMIT {
-                    shown.push_str(crate::lang::tr("\n…（以下省略）", "\n… (truncated)"));
-                }
-                if shown.is_empty() {
-                    shown = crate::lang::tr("（出力なし）", "(no output)").to_string();
-                }
-                dialog::message_title(crate::lang::tr("実行結果", "Run Result"));
-                confirm::message(&shown);
+    /// 専用の窓は作らず、結果はターミナルのタブに出す。Run からなら開いているタブの一番後ろにタブを足し、
+    /// ターミナルのタブからならそのタブの末尾に足す。どちらも最後に次の入力行を出す。
+    fn on_ran(self: &Rc<Self>, id: Option<u64>, cmd: String, cwd: PathBuf, result: Result<String, String>) {
+        let out = match result {
+            Ok(o) => o,
+            Err(e) => {
+                log::error(TAG, &format!("コマンド実行に失敗: {e}"));
+                if crate::lang::is_en() { format!("Could not run: {e}\n") } else { format!("実行できませんでした: {e}\n") }
             }
-            Err(e) => self.run_failed(&e),
+        };
+        let out = term::cap_output(out, term::OUTPUT_MAX, crate::lang::is_en());
+        let tail = term::after_output(&out, &cwd);
+        match id.and_then(|id| self.find(id)) {
+            Some(d) => {
+                d.buf.clone().append(&tail);
+                *d.term.borrow_mut() = Some((cwd, false));
+                self.term_to_end(&d);
+            }
+            // 足す先のタブが閉じられていたら何もしない
+            None if id.is_some() => {}
+            None => {
+                let text = format!("{}{}\n{}", term::prompt(&cwd), cmd, tail);
+                let n = self.new_doc();
+                self.set_text_quiet(&n, &text);
+                *n.term.borrow_mut() = Some((cwd, false));
+                self.activate(n.id);
+                self.term_to_end(&n);
+            }
         }
     }
 
@@ -4849,40 +4975,129 @@ impl Ui {
 
     /// ブラウザで URL を開く。開けなければ理由を出す。
     /// GitHub の最新のリリースを裏で読み、結果を UpdateChecked で受け取る。
-    fn check_update(&self) {
+    /// `silent`（起動時の確認）なら、新しい版がある時だけ知らせる（確かめ中・最新・失敗は出さない）。
+    fn check_update(&self, silent: bool) {
         use crate::neo::update;
-        self.flash(crate::lang::tr("新しい版を確かめています…", "Checking for a new version..."));
+        if !silent {
+            self.flash(crate::lang::tr("新しい版を確かめています…", "Checking for a new version..."));
+        }
         let tx = self.tx;
         thread::spawn(move || {
             let r = platform::fetch_text(&update::api_url())
                 .map_err(|e| e.to_string())
                 .and_then(|j| update::parse_latest(&j).ok_or_else(|| crate::lang::tr("公開されたリリースがありません", "No published release").to_string()));
-            tx.send(Msg::UpdateChecked(r));
+            tx.send(Msg::UpdateChecked(silent, r));
             app::awake();
         });
     }
 
-    fn on_update_checked(&self, r: Result<crate::neo::update::Latest, String>) {
+    fn on_update_checked(self: &Rc<Self>, silent: bool, r: Result<crate::neo::update::Latest, String>) {
         use crate::neo::update;
         let en = crate::lang::is_en();
         match r {
             Ok(l) if update::is_newer(&l.tag, dev::VERSION) => {
-                let msg = if en { format!("A new version {} is available (current: {}).", l.tag, dev::VERSION) } else { format!("新しい版 {} が出ています（いまの版: {}）。", l.tag, dev::VERSION) };
-                if confirm::choice(&msg, crate::lang::tr("閉じる", "Close"), crate::lang::tr("配布ページを開く", "Open the download page"), "") == Some(1) {
-                    self.open_site(&l.page);
+                log::info(TAG, &format!("update available: {} (current {}, {} assets)", l.tag, dev::VERSION, l.assets.len()));
+                // すでに知らせのタブがあれば、それを使う（二重に足さない）
+                let existing = self.docs.borrow().iter().find(|d| d.update.borrow().is_some()).map(|d| d.id);
+                if let Some(id) = existing {
+                    if !silent {
+                        self.activate(id);
+                    }
+                    return;
+                }
+                // 専用の画面は作らず、開いているタブの一番後ろに更新内容のタブを足す。
+                // 「更新する」を押せば入れ替えて起動し直す。後にしたい時はタブを閉じるだけ
+                let text = update::announcement(&l, dev::VERSION, en);
+                let n = self.new_doc();
+                self.set_text_quiet(&n, &text);
+                n.st.borrow_mut().chars = document::char_count(&text);
+                *n.update.borrow_mut() = Some(l);
+                if silent {
+                    // 起動時は、開いていた文書を前に出したまま、タブだけ足す
+                    self.refresh_tabs();
+                } else {
+                    self.activate(n.id);
+                    self.refresh_find();
                 }
             }
+            Ok(l) if silent => log::info(TAG, &format!("up to date ({}; latest {})", dev::VERSION, l.tag)),
             Ok(l) => self.flash(&if en { format!("Up to date ({}; latest release {})", dev::VERSION, l.tag) } else { format!("最新です（{}。公開中の最新 {}）", dev::VERSION, l.tag) }),
             Err(e) => {
                 log::warn(TAG, &format!("update check failed: {e}"));
-                let msg = if en { format!("Could not check for a new version.
-
-{e}") } else { format!("新しい版を確かめられませんでした。
-
-{e}") };
-                if confirm::choice(&msg, crate::lang::tr("閉じる", "Close"), crate::lang::tr("リリースのページを開く", "Open the releases page"), "") == Some(1) {
-                    self.open_site(&update::releases_page());
+                if !silent {
+                    // 窓は出さず、同じ窓の知らせの欄に出す（理由はログにも残る）
+                    self.flash(&if en { format!("Could not check for a new version ({e})") } else { format!("新しい版を確かめられませんでした（{e}）") });
                 }
+            }
+        }
+    }
+
+    /// 知らせのタブの「更新する／更新しない」を押したか（押した位置で見る）。押していれば処理して true。
+    fn click_update_link(self: &Rc<Self>) -> bool {
+        use crate::neo::update;
+        let d = self.doc();
+        let Some(latest) = d.update.borrow().clone() else { return false };
+        let pos = self.editor.xy_to_position(app::event_x(), app::event_y(), PositionType::Character).max(0) as usize;
+        let text = d.buf.text();
+        let Some((_, _, link)) = update::links(&text, crate::lang::is_en()).into_iter().find(|(s, e, _)| (*s..*e).contains(&pos)) else { return false };
+        match link {
+            // 編集欄のクリックの処理の最中に、その編集欄の中身を差し替えないよう、閉じるのは後に回す
+            update::Link::NotNow => {
+                let (u, id) = (Rc::clone(self), d.id);
+                app::add_timeout3(0.0, move |_| u.close_tab(id));
+            }
+            update::Link::Update => self.start_update(&latest),
+        }
+        true
+    }
+
+    /// 新しい版を落として、いまの exe と入れ替える（裏で）。終わったら UpdateReady で起動し直す。
+    /// 入れ替えられない OS（macOS・Linux は zip で配る）では、配布ページを開く。
+    fn start_update(&self, latest: &crate::neo::update::Latest) {
+        use crate::neo::update;
+        let Some(url) = update::asset_to_install(latest).map(str::to_string) else {
+            self.open_site(&latest.page);
+            return;
+        };
+        if self.updating.replace(true) {
+            self.flash(crate::lang::tr("新しい版を落としています…", "Downloading the new version..."));
+            return;
+        }
+        self.flash(crate::lang::tr("新しい版を落としています…（終わると起動し直します）", "Downloading the new version... (NeoNote restarts when done)"));
+        log::info(TAG, &format!("update: download {}", latest.tag));
+        let tx = self.tx;
+        thread::spawn(move || {
+            tx.send(Msg::UpdateReady(install_update(&url)));
+            app::awake();
+        });
+    }
+
+    /// 入れ替え終えたら、新しい版を起動してから閉じる（未保存のタブは、いつもの控えから新しい版で戻る）。
+    fn on_update_ready(&self, r: Result<PathBuf, String>) {
+        self.updating.set(false);
+        let exe = match r {
+            Ok(exe) => exe,
+            Err(e) => {
+                log::warn(TAG, &format!("update failed: {e}"));
+                self.flash(&if crate::lang::is_en() { format!("Could not update ({e})") } else { format!("更新できませんでした（{e}）") });
+                return;
+            }
+        };
+        // ふつうに閉じる時と同じく、先に未保存の変更を控えに書く（または確かめる）。取り消されたら、起動し直さない
+        if !self.confirm_quit() {
+            self.flash(crate::lang::tr("更新しました。次に起動した時から新しい版になります", "Updated. The new version starts next time"));
+            return;
+        }
+        // 新しい版は、この窓が閉じるのを待ってから起動の判定をする（この窓へ譲ってしまわないように）
+        let started = std::process::Command::new(&exe).arg("--after-update").arg(std::process::id().to_string()).spawn();
+        match started {
+            Ok(_) => {
+                log::info(TAG, "update: restarting");
+                self.quit();
+            }
+            Err(e) => {
+                log::warn(TAG, &format!("update failed: {e}"));
+                self.flash(&if crate::lang::is_en() { format!("Could not update ({e})") } else { format!("更新できませんでした（{e}）") });
             }
         }
     }
@@ -6253,6 +6468,9 @@ impl Ui {
         if key != Key::Tab && key != Key::Enter && key != Key::KPEnter {
             return false;
         }
+        if key != Key::Tab && self.term_enter(&self.doc()) {
+            return true;
+        }
         if key != Key::Tab && self.open_chunk_at_cursor() {
             return true;
         }
@@ -6711,6 +6929,7 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         arch_content: RefCell::new(None),
         arch_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         session_owner: paths.is_empty() && !new_window,
+        updating: Cell::new(false),
         ipc: RefCell::new(None),
         closed: RefCell::new(Vec::new()),
         config_path,
@@ -6770,6 +6989,9 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
     editor.handle(move |_, ev| {
         if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Right {
             u.context_menu();
+            true
+        } else if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Left && !app::is_event_shift() && u.click_update_link() {
+            // 新しい版の知らせのタブの「更新する／更新しない」
             true
         } else if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Left && (app::is_event_shift() || app::is_event_command()) && u.open_reference_at_click() {
             // Shift + クリック（Ctrl / Cmd + クリックも同じ）で、`ns:path` の指すファイルを開く
@@ -6911,13 +7133,21 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         ui.open_paths(paths.into_iter().map(PathBuf::from).collect());
     }
     ui.show_welcome_if_empty();
+    // 前の更新で残した古い exe を消し、新しい版が出ていないか裏で確かめる（出ていればタブを足すだけ）
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(crate::neo::update::old_exe_path(&exe));
+    }
+    if ui.session_owner {
+        ui.check_update(true);
+    }
 
     while app.wait() {
         while let Some(msg) = rx.recv() {
             match msg {
                 Msg::Loaded(id, p, r) => ui.on_loaded(id, p, r),
                 Msg::AppendTail(id) => ui.append_tail(id),
-                Msg::UpdateChecked(r) => ui.on_update_checked(r),
+                Msg::UpdateChecked(silent, r) => ui.on_update_checked(silent, r),
+                Msg::UpdateReady(r) => ui.on_update_ready(r),
                 Msg::Do(a) => ui.perform(a),
                 Msg::SideJump(line) => ui.side_jump(line),
                 Msg::SidePin => ui.toggle_side_pin(),
@@ -6951,7 +7181,7 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
                     ui.refresh_tabs();
                     ui.find_bar.place();
                 }
-                Msg::Ran(r) => ui.on_ran(r),
+                Msg::Ran(id, cmd, cwd, r) => ui.on_ran(id, cmd, cwd, r),
                 Msg::ConfigSaved => ui.apply_config(),
                 Msg::PdfText(id, r) => ui.on_pdf_text(id, r),
                 Msg::Book(id, r) => ui.on_book(id, r),

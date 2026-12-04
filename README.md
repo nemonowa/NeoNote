@@ -8,7 +8,7 @@
 ![Rust](https://img.shields.io/badge/Rust-fltk--rs-b7410e?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-555)
 ![Binary](https://img.shields.io/badge/binary-single%20exe-2ea44f)
-![Tests](https://img.shields.io/badge/tests-511%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-520%20passed-brightgreen)
 
 ![NeoNote](docs/screenshots/main.png)
 
@@ -59,6 +59,8 @@ Author   : argonaute_nemo
 
 設定は OS の設定の場所の `neonote` フォルダに保存する（Windows は `%APPDATA%\neonote`、macOS は `~/Library/Application Support/neonote`、Linux は `~/.config/neonote`）。
 実行ファイルと同じ場所に `neonote` フォルダを作っておくと、そこに保存する（USB メモリなどで持ち歩く使い方）。
+
+Windows では `%LOCALAPPDATA%\Programs\NeoNote` に置くのがおすすめ（管理者の権限なしで更新できる）。Program Files や OneDrive で同期しているフォルダでは、更新できないことがある。
 
 ```text
 neonote [パス...]        # 引数を付けると、そのファイルをタブで開く（起動中ならそのウィンドウで）
@@ -117,7 +119,7 @@ cargo build --release
 | ⛏️ NBT・データパック | データパックの雛形を作る・`.dat`・`.nbt`・`.schem`・`.litematic`・`.mca`（チャンクの一覧から開く） |
 | 🧩 HEX | 1行16バイト・不正な箇所があれば位置を示して保存を中止 |
 | 🖥️ 表示 | 折り返し（既定で有効）・文字サイズ・全画面（`F11`）・最前面に固定・文字数 / 行数 / 単語数・行番号と右パネルの幅の調整 |
-| 🛠️ ほか | JSON の整形・コマンドプロンプトでの実行・パスのコピー・デスクトップへのショートカット・Windows のジャンプリスト（タスクバーの右クリックで最近のファイル）・更新ボタンで新しい版を確認 |
+| 🛠️ ほか | JSON の整形・コマンドプロンプトでの実行・パスのコピー・デスクトップへのショートカット・Windows のジャンプリスト（タスクバーの右クリックで最近のファイル）・起動時に新しい版を知らせ、ワンクリックで更新（Windows）・コマンドの結果のタブで続けて実行 |
 
 ---
 
@@ -166,7 +168,8 @@ cargo build --release
 
 ## ❱ 更新履歴【ChangeLog】
 
-- **最新（v2.1.78）：** ウィンドウを増やさない動き・続きから・保存前の控え・正規表現の検索・コードの色分け・GitHub に近い Markdown のプレビュー（数式の簡易表示）・HTML の色の再現・フォルダの大きさの図・ext イメージの閲覧・乗せて確かめる値・日本語と英語の切り替え・配色の追加・更新ボタンでの新しい版の確認を加えた。
+- **最新（v2.1.86）：** 新しい版が出たら更新内容をタブで知らせ、「更新する」を押すだけで入れ替えて起動し直す。コマンドの結果のタブで続けてコマンドを打てる。ダブルクリックで開いた時にウィンドウが前に出ないことがある問題と、画像の多いフォルダの図を開くと落ちることがある問題を直した。
+- **v2.1.78：** ウィンドウを増やさない動き・続きから・保存前の控え・正規表現の検索・コードの色分け・GitHub に近い Markdown のプレビュー（数式の簡易表示）・HTML の色の再現・フォルダの大きさの図・ext イメージの閲覧・乗せて確かめる値・日本語と英語の切り替え・配色の追加・更新ボタンでの新しい版の確認を加えた。
 - **v2.1.77：** Minecraft の NBT をテキストとツリー形式で編集できるようにし、配色の追加と右パネルを加えた。
 - **すべての履歴：** [changelog.md](changelog.md)
 - **Discord：** [更新履歴チャンネル](https://discord.com/channels/1233036571243188296/1363604094895521944)

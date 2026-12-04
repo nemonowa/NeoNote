@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "neonote"
-version = "2.1.85"
+version = "2.1.86"
 dependencies = [
  "cc",
  "encoding_rs",

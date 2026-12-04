@@ -38,6 +38,7 @@ pub mod htmlview;
 pub mod peek;
 pub mod unsaved;
 pub mod udffs;
+pub mod term;
 pub mod update;
 pub mod imagefile;
 pub mod fontfile;

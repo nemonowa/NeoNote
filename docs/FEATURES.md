@@ -173,6 +173,8 @@ Keywords: Windows jump list, taskbar right-click, recent files, command line, dr
 | ジャンプリスト | タスクバーのアイコンを右クリックして最近のファイルを開く（COM を直接呼ぶ。Windows での動作は未確認） | `src/jumplist.rs` |
 | コマンドライン | `neonote [--log-level LEVEL] [--] [パス...]`。全てタブで開く | `src/main.rs` |
 | ドロップ・ショートカット | ウィンドウへドロップで開く、デスクトップへのショートカット、パスのコピー、Run In CMD | `src/neo/dropped.rs`, `src/app.rs` |
+| Run の結果のタブ | 選択を実行した結果をタブに出す。そのタブの最後の行で Enter を押すと、続けてコマンドを実行する（`cd` はタブごとに覚える） | `src/neo/term.rs`, `src/app.rs` |
+| 更新 | 起動時に新しい版を確かめ、出ていればリリースのタイトルと説明文のタブを一番後ろに足す。「更新する」を押すと入れ替えて起動し直す（Windows。macOS・Linux は配布ページを開く）。後にする時はタブを閉じる | `src/neo/update.rs`, `src/app.rs` |
 | ポータブル | 実行ファイルの隣に `neonote` フォルダを作ると、そこへ設定を保存（USB メモリ向け） | `src/neo/config.rs` |
 | 配布 | 単一の実行ファイル。ビルドして `target/` の不要物を消し、exe を `build.cmd` と同じ場所へ出す Windows 用の `build.cmd` は、リポジトリとは別のファイルで配る | `build.cmd`（別ファイル） |
 

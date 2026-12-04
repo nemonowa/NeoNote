@@ -71,11 +71,17 @@ fn spawn_detached(mut cmd: Command) -> io::Result<()> {
 /// OS の `curl` を、シェルを通さず窓を出さずに走らせる（依存を増やさないため、HTTP の部品は持たない）。
 /// http(s) 以外・大きすぎるもの（32 MiB 超）・20 秒を超えるものは失敗にする。`out` が None なら中身を標準出力で受け取る。
 fn curl(url: &str, out: Option<&Path>) -> io::Result<Vec<u8>> {
+    curl_limited(url, out, 20, 32 << 20)
+}
+
+/// `curl` の、時間（秒）と大きさ（バイト）の上限を決めて走らせる形。
+fn curl_limited(url: &str, out: Option<&Path>, max_secs: u32, max_bytes: u64) -> io::Result<Vec<u8>> {
     if !is_http_url(url) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, crate::lang::tr("http(s) の URL ではありません", "Not an http(s) URL")));
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "20", "--max-filesize", "33554432", "--proto", "=http,https", "-A", "NeoNote"]);
+    cmd.args(["-fsSL", "--proto", "=http,https", "-A", "NeoNote"]);
+    cmd.arg("--max-time").arg(max_secs.to_string()).arg("--max-filesize").arg(max_bytes.to_string());
     if let Some(dest) = out {
         cmd.arg("-o").arg(dest);
     }
@@ -106,6 +112,11 @@ fn curl(url: &str, out: Option<&Path>) -> io::Result<Vec<u8>> {
 /// URL の画像を `dest` に保存する。
 pub fn download(url: &str, dest: &Path) -> io::Result<()> {
     curl(url, Some(dest)).map(|_| ())
+}
+
+/// 新しい版の配布ファイルを `dest` に保存する（大きく遅いことがあるので、上限を広げる: 10 分・256 MiB）。
+pub fn download_release(url: &str, dest: &Path) -> io::Result<()> {
+    curl_limited(url, Some(dest), 600, 256 << 20).map(|_| ())
 }
 
 /// URL の中身を文字として読む。
@@ -303,9 +314,16 @@ pub fn move_to_trash(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "trash is supported only on Windows"))
 }
 
+/// シェルの出力を文字にする。UTF-8 でなければ Windows-31J として読む（日本語の Windows の cmd の出力）。改行は LF にそろえる。
+fn shell_text(b: &[u8]) -> String {
+    use crate::neo::encoding::Encoding;
+    Encoding::Utf8.decode(b).or_else(|_| Encoding::Windows31J.decode(b)).unwrap_or_else(|_| String::from_utf8_lossy(b).into_owned()).replace("\r\n", "\n")
+}
+
 /// 文字列をシェルのコマンドとして実行し、標準出力と標準エラーをまとめて返す（終わるまで待つ）。
+/// `cwd` のフォルダで実行する。入力は渡さない（入力を待つコマンドはすぐ終わる）。
 /// GUI を塞がないよう、呼び出し側でスレッドに載せること。
-pub fn run_shell(command: &str) -> io::Result<String> {
+pub fn run_shell(command: &str, cwd: &Path) -> io::Result<String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -319,9 +337,9 @@ pub fn run_shell(command: &str) -> io::Result<String> {
         c.arg("-c").arg(command);
         c
     };
-    let out = cmd.stdin(Stdio::null()).output()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let out = cmd.current_dir(cwd).stdin(Stdio::null()).output()?;
+    let mut text = shell_text(&out.stdout);
+    text.push_str(&shell_text(&out.stderr));
     if !out.status.success() {
         if let Some(code) = out.status.code() {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -452,6 +470,56 @@ pub fn allow_foreground_window() {
     }
 }
 
+/// プロセス `pid` の主の窓（見えていて、持ち主の無い一番上の窓）を前に出す（最小化されていれば戻す）。出せたら true。
+/// ダブルクリックで起動された側は、利用者の操作で起動されたので前面を取る権利を持っている。頼んだ相手が自分で
+/// 前に出ようとしても、その時には権利が切れていてタスクバーが点滅するだけのことがあるので、権利のある側から出す。
+#[cfg(windows)]
+pub fn bring_process_window_to_front(pid: u32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    const GW_OWNER: u32 = 4;
+    const SW_RESTORE: i32 = 9;
+    struct Find {
+        pid: u32,
+        hwnd: isize,
+    }
+    extern "system" fn each(hwnd: isize, lparam: isize) -> i32 {
+        // SAFETY: lparam は下で渡した &mut Find（EnumWindows が返るまで生きている）
+        let f = unsafe { &mut *(lparam as *mut Find) };
+        let mut owner_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner_pid) };
+        if owner_pid == f.pid && unsafe { IsWindowVisible(hwnd) } != 0 && unsafe { GetWindow(hwnd, GW_OWNER) } == 0 {
+            f.hwnd = hwnd;
+            return 0; // 見つけた: 数えるのをやめる
+        }
+        1
+    }
+    let mut f = Find { pid, hwnd: 0 };
+    unsafe { EnumWindows(each, &mut f as *mut Find as isize) };
+    if f.hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        if IsIconic(f.hwnd) != 0 {
+            ShowWindow(f.hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(f.hwnd) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_process_window_to_front(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn local_fields(secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
     // struct tm の先頭 6 項目（秒・分・時・日・月・年）は どの OS でもこの並び。残りは余裕を持って確保する
@@ -514,8 +582,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_shell_captures_both_streams_and_exit_code() {
-        assert_eq!(run_shell("echo hi").unwrap(), "hi\n");
-        let t = run_shell("echo out; echo err 1>&2; exit 3").unwrap();
+        assert_eq!(run_shell("echo hi", Path::new(".")).unwrap(), "hi\n");
+        let t = run_shell("echo out; echo err 1>&2; exit 3", Path::new(".")).unwrap();
         assert!(t.contains("out") && t.contains("err") && t.contains("[exit code 3]"));
     }
 
