@@ -530,15 +530,14 @@ struct Ui {
 }
 
 /// 画像ファイルの (幅, 高さ)。FLTK で読めなければ None。
-/// Preview で見せる画像の道筋。FLTK が読めない形式（webp・tiff・tga・dds・psd）は、PNG に直して一時フォルダへ書く。
+/// Preview で見せる画像の道筋。FLTK が読めない形式（webp・tiff・tga・dds・psd）は、PNG に直して `cache/preview` へ書く。
 fn shown_image(p: &Path) -> PathBuf {
     if !crate::neo::imgdecode::is_decodable_path(p) {
         return p.to_path_buf();
     }
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let Some(r) = std::fs::read(p).ok().and_then(|b| crate::neo::imgdecode::decode(&b, &ext)) else { return p.to_path_buf() };
-    let dir = std::env::temp_dir().join("neonote_preview");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = platform::cache_dir("preview");
     let name = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -616,11 +615,11 @@ fn file_meta_rows(p: &Path) -> Vec<(String, String)> {
     rows
 }
 
-/// URL の画像を一時ファイルに保存して、そのパスを返す。中身が画像でなければ失敗にして消す。
+/// URL の画像を `cache/download` に保存して、そのパスを返す。中身が画像でなければ失敗にして消す。
 fn fetch_image(url: &str) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind, Read};
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let part = std::env::temp_dir().join(format!("neonote-{}-{stamp}.part", std::process::id()));
+    let part = platform::cache_dir("download").join(format!("{}-{stamp}.part", std::process::id()));
     platform::download(url, &part)?;
     let mut head = [0u8; 32];
     let n = std::fs::File::open(&part).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
@@ -2068,11 +2067,11 @@ impl Ui {
         crate::neo::mapart::colors_of(&root)
     }
 
-    /// 地図（map_N.dat）の絵を PNG にして、新しいタブで開く（一時フォルダに書く）。
+    /// 地図（map_N.dat）の絵を PNG にして、新しいタブで開く（`cache/map` に書く）。
     fn view_mc_map(self: &Rc<Self>) {
         let Some(colors) = self.map_colors() else { return };
         let stem = self.doc().st.borrow().path.as_deref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "map".into());
-        let dir = std::env::temp_dir().join("neonote_map");
+        let dir = platform::cache_dir("map");
         let file = dir.join(format!("{stem}.png"));
         let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, crate::neo::mapart::to_png(&colors, 4)));
         match written {
@@ -7122,6 +7121,7 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
     win.show();
     ui.start_ipc();
     log::info(TAG, &format!("started {} (build {})", dev::version(), dev::BUILD));
+    platform::cleanup_cache();
     if ui.session_owner {
         ui.arm_unsaved();
     }

@@ -123,7 +123,7 @@ pub struct State {
 /// 「道筋 → ファイルの先頭のバイト」を返す読み込み（読めなければ None）。
 pub type HeadReader = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
 
-type ShadeKey = ((i32, i32, i32, i32), Camera, (u8, u8, u8), (u8, u8, u8), u64);
+type ShadeKey = ((i32, i32, i32, i32), Camera, (u8, u8, u8), (u8, u8, u8), u64, bool);
 
 struct Shade {
     key: ShadeKey,
@@ -506,18 +506,10 @@ fn draw_outline(s: treemap::Rect, frame: (i32, i32, i32, i32)) {
     }
 }
 
-fn fill_quad(q: [(f64, f64); 4]) {
-    draw::begin_polygon();
-    for (x, y) in q {
-        draw::vertex(x, y);
-    }
-    draw::end_polygon();
-}
-
 /// 平らな表示（立体感はクッション陰影の画像）。
 fn draw_flat(st: &mut State, r: (i32, i32, i32, i32), bg: (u8, u8, u8)) {
     // 並べ直したときと配色が変わったときだけ作り、あとは使い回す
-    let key: ShadeKey = (r, st.cam, bg, color_text(), st.cells_gen);
+    let key: ShadeKey = (r, st.cam, bg, color_text(), st.cells_gen, false);
     if r.2 > 0 && r.3 > 0 && st.shade.as_ref().map(|s| s.key) != Some(key) {
         let img = cushion::render(&st.cells, &st.cam, r, bg, &|c| base_color(c, bg));
         st.shade = Some(Shade { key, img });
@@ -535,28 +527,22 @@ fn draw_flat(st: &mut State, r: (i32, i32, i32, i32), bg: (u8, u8, u8)) {
     }
 }
 
-/// 3D 表示。奥から手前の順に、側面・上の面・中身を 1 つずつ描く（手前が奥を隠す）。
+/// 3D 表示。立体は並べ直した時と配色が変わった時だけ 1 枚の画像に描いて使い回し（`map3d::render`）、
+/// 毎回描くのは中身（名前・縮めた画像）と、乗っている・選んだ四角の枠だけにする。
 fn draw_solids(st: &mut State, r: (i32, i32, i32, i32), bg: (u8, u8, u8)) {
+    let key: ShadeKey = (r, st.cam, bg, color_text(), st.cells_gen, true);
+    if r.2 > 0 && r.3 > 0 && st.shade.as_ref().map(|s| s.key) != Some(key) {
+        let cells = &st.cells;
+        let img = map3d::render(&st.solids, r, bg, &|i| base_color(&cells[i], bg));
+        st.shade = Some(Shade { key, img });
+    }
+    if let Some(sh) = &st.shade {
+        let _ = draw::draw_image(&sh.img, r.0, r.1, r.2, r.3, ColorDepth::Rgb8);
+    }
     let State { cells, solids, previews, thumbs, hover, selected, .. } = st;
     for sol in solids.iter() {
         let c = &cells[sol.idx];
-        let base = base_color(c, bg);
-        if sol.faces_in_range() {
-            draw::set_draw_color(rgb(mix(base, (0, 0, 0), 42))); // 手前（光が当たらない）
-            fill_quad(sol.front());
-            draw::set_draw_color(rgb(mix(base, (0, 0, 0), 22))); // 左
-            fill_quad(sol.left());
-        }
-        if let Some((x, y, w, h)) = cushion::pixel_rect(sol.top, r) {
-            draw::draw_rect_fill(x, y, w, h, rgb(base));
-            if w > 2 && h > 2 {
-                // 上の面の左と上の縁は光が当たって明るい
-                draw::set_draw_color(rgb(mix(base, (255, 255, 255), 24)));
-                draw::draw_line(x, y, x + w - 1, y);
-                draw::draw_line(x, y, x, y + h - 1);
-            }
-        }
-        draw_face_content(previews, thumbs, c, sol.top, r, base);
+        draw_face_content(previews, thumbs, c, sol.top, r, base_color(c, bg));
         if *hover == Some(sol.idx) || is_selected(selected, c) {
             draw_outline(sol.top, r);
         }

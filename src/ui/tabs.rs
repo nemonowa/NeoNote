@@ -57,7 +57,7 @@ pub fn point_in(x: i32, y: i32, left: i32, top: i32, w: i32, h: i32) -> bool {
 /// タブに出す名前。名前の無い文書は `guess`（中身から作った名前）、それも無ければ "Untitled"。変更ありは先頭に `*`、読込中は `Loading... `。
 pub fn tab_label(path: Option<&Path>, guess: Option<&str>, dirty: bool, loading: bool) -> String {
     let name = path
-        .map(|p| crate::log::file_name(&p.to_string_lossy()).to_string())
+        .map(|p| dir_or_file_name(&p.to_string_lossy()))
         .filter(|n| !n.is_empty())
         .or_else(|| guess.map(str::to_string))
         .unwrap_or_else(|| crate::lang::tr("無題", "Untitled").to_string());
@@ -67,6 +67,15 @@ pub fn tab_label(path: Option<&Path>, guess: Option<&str>, dirty: bool, loading:
     } else {
         format!("{mark}{name}")
     }
+}
+
+/// 道筋の最後の名前。フォルダ（末尾の区切りあり）はフォルダの名前、ドライブは `C:`、根は `/`。
+fn dir_or_file_name(p: &str) -> String {
+    let t = p.trim_end_matches(['/', '\\']);
+    if t.is_empty() {
+        return p.chars().next().map(String::from).unwrap_or_default();
+    }
+    crate::log::file_name(t).to_string()
 }
 
 /// 名前の無い文書のタブ名を、最初の中身のある行から作る（記号だけの行は飛ばす）。
@@ -453,6 +462,10 @@ mod tests {
         assert_eq!(tab_label(Some(Path::new("/a/b/c.txt")), None, true, false), "*c.txt");
         assert_eq!(tab_label(Some(Path::new("C:\\x\\y.json")), None, false, false), "y.json");
         assert_eq!(tab_label(Some(Path::new("/a/b/c.txt")), None, true, true), "読込中... c.txt");
+        assert_eq!(tab_label(Some(Path::new("C:\\")), None, false, false), "C:");
+        assert_eq!(tab_label(Some(Path::new("C:\\Users\\nemo\\")), None, false, false), "nemo");
+        assert_eq!(tab_label(Some(Path::new("/home/a/")), None, false, false), "a");
+        assert_eq!(tab_label(Some(Path::new("/")), None, false, false), "/");
     }
 
     #[test]

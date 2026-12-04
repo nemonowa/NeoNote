@@ -528,7 +528,7 @@ pub fn read_path(p: &Path, path: &str, max: u64) -> Result<Vec<u8>, String> {
 pub const EXTRACT_MAX: u64 = 64 << 20;
 
 fn temp_root() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("neonote-ext-{}", std::process::id()))
+    crate::platform::cache_dir("extract").join(std::process::id().to_string())
 }
 
 /// 取り出し先で使える名前にする（Windows で使えない文字と、`.` `..` を避ける）。

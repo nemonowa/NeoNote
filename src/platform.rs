@@ -354,11 +354,74 @@ pub fn run_shell(command: &str, cwd: &Path) -> io::Result<String> {
 /// バイナリに埋め込んだ既定フォント（NeoFont）。
 static BUNDLED_FONT: &[u8] = include_bytes!("../assets/NeoFont.ttf");
 
+/// NeoNote が自分で作るファイル（キャッシュ・取り出し・変換した画像など）を置くフォルダ。
+/// 設定と同じフォルダ（`%APPDATA%\neonote`、持ち歩き用なら exe の隣の `neonote`）の `cache/<kind>`。
+/// 設定のフォルダが決まらない時と、テストの時だけ OS の一時フォルダ（`neonote_<kind>`）を使う。
+pub fn cache_dir(kind: &str) -> PathBuf {
+    #[cfg(not(test))]
+    if let Some(d) = crate::neo::config::path().and_then(|p| p.parent().map(|d| d.join("cache").join(kind))) {
+        if std::fs::create_dir_all(&d).is_ok() {
+            return d;
+        }
+    }
+    let d = std::env::temp_dir().join(format!("neonote_{kind}"));
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 /// 埋め込みフォントをディスクに書き出して、そのパスを返す。
-/// FLTK はメモリからフォントを読めない（ファイルのパスが要る）ため、一時フォルダに展開する。
+/// FLTK はメモリからフォントを読めない（ファイルのパスが要る）ため、`cache_dir("font")` に展開する。
 /// 同じ内容が既にあれば書き直さない（2 回目以降の起動を速くする）。
 pub fn bundled_font_path() -> io::Result<PathBuf> {
-    bundled_font_in(&std::env::temp_dir().join(concat!("neonote-font-", env!("CARGO_PKG_VERSION"))))
+    bundled_font_in(&cache_dir("font"))
+}
+
+/// 起動時の掃除（起動を待たせないよう別のスレッドで）。
+/// `cache/` の中で 1 日より古い物を消す（同時に動いている別のウィンドウの物を消さないよう、古さで決める）。
+/// 以前の版が OS の一時フォルダに置いた物（neonote-font-<版>・neonote_preview・neonote_map・neonote-ext-<番号>・
+/// URL から落とした画像 neonote-<番号>-<時刻>.*）も消す。
+pub fn cleanup_cache() {
+    std::thread::spawn(|| {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let old = |p: &Path| {
+            std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > day)
+        };
+        let remove = |p: &Path| {
+            let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        };
+        if let Some(root) = crate::neo::config::path().and_then(|p| p.parent().map(|d| d.join("cache"))) {
+            for kind in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                if kind.file_name() == "font" {
+                    continue;
+                }
+                for e in std::fs::read_dir(kind.path()).into_iter().flatten().flatten() {
+                    if old(&e.path()) {
+                        remove(&e.path());
+                    }
+                }
+            }
+        }
+        for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let legacy_font = name.starts_with("neonote-font-");
+            let legacy = name == "neonote_preview" || name == "neonote_map" || is_legacy_temp_name(&name);
+            if legacy_font || (legacy && old(&e.path())) {
+                remove(&e.path());
+            }
+        }
+    });
+}
+
+/// `neonote-ext-<数字>`・`neonote-<数字>-<数字>.<拡張子>`（以前の版が一時フォルダに置いた物）か。
+fn is_legacy_temp_name(name: &str) -> bool {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("neonote-ext-") {
+        return digits(rest);
+    }
+    let Some(rest) = name.strip_prefix("neonote-") else { return false };
+    let stem = rest.split('.').next().unwrap_or("");
+    let mut it = stem.split('-');
+    matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if digits(a) && digits(b)) && rest.contains('.')
 }
 
 fn bundled_font_in(dir: &Path) -> io::Result<PathBuf> {
