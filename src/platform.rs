@@ -426,6 +426,11 @@ fn run_shell_limited(command: &str, cwd: &Path, max_time: std::time::Duration, m
     let mut stopped = None;
     let status = loop {
         if let Some(st) = child.try_wait()? {
+            // 出力の上限で読むのをやめると、管が閉じて子が自分で終わる（Unix の SIGPIPE）。止めたのと同じに扱う
+            if over.load(Ordering::Relaxed) {
+                stopped = Some(crate::lang::tr("出力が多すぎるため止めました", "Stopped: too much output"));
+                break None;
+            }
             break Some(st);
         }
         let why = if over.load(Ordering::Relaxed) {

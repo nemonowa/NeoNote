@@ -2112,10 +2112,18 @@ mod tests {
         // 大文字小文字を区別しないファイルシステムの代わりに、ハードリンクで「2 つの名前が同じ物」を作る
         let r = tmpdir("caseonly");
         fs::write(r.join("a.txt"), "A").unwrap();
-        fs::hard_link(r.join("a.txt"), r.join("A.txt")).unwrap();
+        // macOS の既定のように大文字小文字を区別しない所では、A.txt はもう a.txt と同じ物なのでリンクは要らない
+        let case_insensitive = r.join("A.txt").exists();
+        if !case_insensitive {
+            fs::hard_link(r.join("a.txt"), r.join("A.txt")).unwrap();
+        }
         assert_eq!(rename_dir(&r, &[e("a.txt")], &["A.txt".to_string()]).unwrap(), 1);
-        assert!(!r.join("a.txt").exists());
+        assert!(fs::read_dir(&r).unwrap().flatten().all(|e| e.file_name() != "a.txt"));
         assert_eq!(fs::read_to_string(r.join("A.txt")).unwrap(), "A");
+        if case_insensitive {
+            let _ = fs::remove_dir_all(&r);
+            return;
+        }
         // 区別するファイルシステムで別のファイルなら、上書きしない
         fs::write(r.join("b.txt"), "b").unwrap();
         fs::write(r.join("B.txt"), "B").unwrap();
