@@ -621,6 +621,8 @@ fn convert(src: &str, imgs: &Images, theme: (Rgb, Rgb, Rgb)) -> (String, bool, b
     let low = src.to_ascii_lowercase(); // ASCII だけ小文字にするので、バイト位置は src と同じ
     let b = src.as_bytes();
     let mut o = Out::new(theme);
+    // 閉じタグが後ろに無いと分かった要素（閉じの無い <head> が何千もあるとき、毎回終わりまで探し直さない）
+    let mut no_close: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if o.s.len() > MAX_OUT {
@@ -677,7 +679,11 @@ fn convert(src: &str, imgs: &Images, theme: (Rgb, Rgb, Rgb)) -> (String, bool, b
         if SKIP.contains(&name) {
             if !attrs.trim_end().ends_with('/') {
                 let pat = format!("</{name}");
-                match low[i..].find(&pat) {
+                let found = if no_close.contains(&name) { None } else { low[i..].find(&pat) };
+                if found.is_none() && !no_close.contains(&name) {
+                    no_close.push(name);
+                }
+                match found {
                     Some(p) => {
                         let from = i + p;
                         if name == "style" {
@@ -833,6 +839,14 @@ mod tests {
         assert!(r.contains("<td bgcolor=\"#000080\">b</td>"), "{r}");
         assert_eq!(conv("<div style=\"text-align:center\">a</div>b"), "<center>a</center>b");
         assert_eq!(conv("<p align=center>a</p>"), "<p align=\"center\">a</p>");
+    }
+
+    #[test]
+    fn many_unclosed_heads_do_not_take_quadratic_time() {
+        let h = "<head>a".repeat(300_000); // 閉じの無い head が多数（前は 1 つごとに終わりまで探し直していた）
+        let t = std::time::Instant::now();
+        assert!(conv(&h).contains("aaa"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

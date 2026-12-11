@@ -1,5 +1,6 @@
 // deflate（RFC 1951）の解凍（GUI なし・依存なし）。zip の中身（xlsx / ods の xml）を読むためだけに使う。
-// 作りは zlib 付属の puff.c と同じ（ビットを 1 つずつ読む正準ハフマン復号）。速さより、短さと正しさを優先した。
+// 作りは zlib 付属の puff.c と同じ（正準ハフマン復号）。短い符号（9 ビットまで）は表を 1 回引くだけで読み、
+// 長い符号と、データの終わり近くだけ、ビットを 1 つずつ読む。
 // 圧縮はしない。zlib / gzip のヘッダは扱わない（zip の中身は生の deflate）。
 
 const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -35,7 +36,27 @@ impl Bits<'_> {
         Ok(v)
     }
 
+    /// 先の `FAST` ビットを、読み進めずに覗く（データの終わりで足りなければ None）。
+    fn peek_fast(&self) -> Option<u32> {
+        let mut v = self.buf as u64;
+        let mut n = self.n;
+        let mut p = self.pos;
+        while n < FAST {
+            v |= (*self.d.get(p)? as u64) << n;
+            p += 1;
+            n += 8;
+        }
+        Some((v & ((1 << FAST) - 1)) as u32)
+    }
+
     fn decode(&mut self, h: &Huff) -> R<u16> {
+        if let Some(v) = self.peek_fast() {
+            let (sym, len) = h.fast[v as usize];
+            if len != 0 {
+                self.bits(len as u32)?;
+                return Ok(sym);
+            }
+        }
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
             code |= self.bits(1)? as i32;
@@ -52,10 +73,15 @@ impl Bits<'_> {
     }
 }
 
+/// 表で一度に読む符号の長さ（ビット）。
+const FAST: u32 = 9;
+
 /// 正準ハフマン符号。`count[len]` は長さ len の符号の数、`symbol` は符号の順に並べた記号。
+/// `fast` は、先の `FAST` ビット（読む順）→（記号, 符号の長さ）。長さ 0 は表に無い（長い符号か、使われていない符号）。
 struct Huff {
     count: [u16; 16],
     symbol: Vec<u16>,
+    fast: Vec<(u16, u8)>,
 }
 
 impl Huff {
@@ -83,7 +109,23 @@ impl Huff {
                 offs[l as usize] += 1;
             }
         }
-        Ok(Huff { count, symbol })
+        // 短い符号を表に入れる。符号は上位ビットから流れに入るので、ビットを逆順にした位置に置き、残りの上位ビットは全部埋める。
+        let mut fast = vec![(0u16, 0u8); 1 << FAST];
+        let (mut code, mut index) = (0u32, 0usize);
+        for len in 1..=FAST as usize {
+            for k in 0..count[len] as usize {
+                let rev = (code + k as u32).reverse_bits() >> (32 - len);
+                let sym = symbol[index + k];
+                let mut i = rev as usize;
+                while i < fast.len() {
+                    fast[i] = (sym, len as u8);
+                    i += 1 << len;
+                }
+            }
+            code = (code + count[len] as u32) << 1;
+            index += count[len] as usize;
+        }
+        Ok(Huff { count, symbol, fast })
     }
 }
 
@@ -116,9 +158,13 @@ fn codes(b: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff, max: usize) -
                 return Err(crate::lang::tr("展開後が大きすぎます", "Decompressed data is too large"));
             }
             let start = out.len() - d;
-            for i in 0..len {
-                let c = out[start + i]; // 重なるコピー（d < len）もあるので 1 バイトずつ
-                out.push(c);
+            if d >= len {
+                out.extend_from_within(start..start + len);
+            } else {
+                for i in 0..len {
+                    let c = out[start + i]; // 重なるコピー（d < len）は 1 バイトずつ
+                    out.push(c);
+                }
             }
         }
     }
@@ -205,12 +251,21 @@ pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     inflate_with_dict(data, &[], max_out)
 }
 
+/// `inflate` と同じ。加えて、圧縮データが `data` の何バイト目で終わったかを返す（gzip・zlib の後ろの検査値を読むため）。
+pub fn inflate_end(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
+    inflate_inner(data, &[], max_out)
+}
+
 /// 前の続きとして解凍する（`dict` は直前に出た中身。後ろの 32 KiB を参照できる。cab の MSZIP のように、ブロックが前のブロックを参照する形）。
 /// 返すのは、新しく出た分だけ。
 pub fn inflate_with_dict(data: &[u8], dict: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    inflate_inner(data, dict, max_out).map(|(out, _)| out)
+}
+
+fn inflate_inner(data: &[u8], dict: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
     let dict = &dict[dict.len().saturating_sub(32 * 1024)..];
     let max_out = max_out.saturating_add(dict.len());
-    let run = || -> R<Vec<u8>> {
+    let run = || -> R<(Vec<u8>, usize)> {
         let mut b = Bits { d: data, pos: 0, buf: 0, n: 0 };
         let mut out = dict.to_vec();
         loop {
@@ -222,7 +277,8 @@ pub fn inflate_with_dict(data: &[u8], dict: &[u8], max_out: usize) -> Result<Vec
                 _ => return Err(crate::lang::tr("不正なブロックの種類です", "Invalid block type")),
             }
             if last == 1 {
-                return Ok(out.split_off(dict.len()));
+                // 読み込んだバイトは使い切っている（残りのビットは 8 未満で、最後のバイトの続き）
+                return Ok((out.split_off(dict.len()), b.pos));
             }
         }
     };
@@ -262,6 +318,31 @@ mod tests {
     #[test]
     fn dynamic_huffman_block() {
         assert_eq!(inflate(DYNAMIC, 10_000).unwrap(), DYNAMIC_TEXT.as_bytes());
+    }
+
+    #[test]
+    fn long_and_short_codes_decode_the_same_with_and_without_the_table() {
+        // 長さ 1, 2, …, 15, 15 の符号（過不足の無い表）。9 ビット以下は表で、それより長いものは 1 ビットずつ読む
+        let mut lengths: Vec<u8> = (1..=15).collect();
+        lengths.push(15);
+        let h = Huff::new(&lengths).unwrap();
+        let mut code = 0u32;
+        for (sym, &len) in lengths.iter().enumerate() {
+            // 符号は上位ビットから、下位ビット詰めの流れに入れる
+            let mut bytes = vec![0u8; 4];
+            for k in 0..len as u32 {
+                if (code >> (len as u32 - 1 - k)) & 1 == 1 {
+                    bytes[(k / 8) as usize] |= 1 << (k % 8);
+                }
+            }
+            let exact = (len as usize).div_ceil(8);
+            for d in [&bytes[..], &bytes[..exact]] {
+                // 後ろに余りがあれば表を引き、無ければ（終わり近く）1 ビットずつ読む
+                let mut b = Bits { d, pos: 0, buf: 0, n: 0 };
+                assert_eq!(b.decode(&h).unwrap() as usize, sym, "len {len}");
+            }
+            code = (code + 1) << if sym + 1 < lengths.len() && lengths[sym + 1] > len { 1 } else { 0 };
+        }
     }
 
     #[test]

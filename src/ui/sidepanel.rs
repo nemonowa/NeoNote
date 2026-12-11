@@ -98,6 +98,8 @@ pub struct State {
     previews: mapprev::Cache,
     pub head: Option<HeadReader>,
     pending: bool,
+    /// 続きを描く予約が入っているか（描くたびに予約を足すと、時計が増えて描き直しが倍々になる）。
+    again_queued: Rc<std::cell::Cell<bool>>,
     /// 画像のファイルの四角に出す、縮めた画像（裏で読む）。読む所はアプリが `set_thumb_source` で付ける。
     thumbs: mapthumb::Thumbs,
     thumb_source: Option<mapthumb::Source>,
@@ -592,9 +594,13 @@ fn draw_tree(st: &mut State, w: &Widget) {
         draw::draw_text2(&z, r.0 + r.2 - zoom_w, ly, zoom_w, ROW_H, Align::Right);
     }
     // 読み込みの続きがあるなら、少し後にもう一度描く（読み込みは数個ずつ。画面を止めない）
-    if st.pending {
+    if st.pending && !st.again_queued.replace(true) {
         let mut again = w.clone();
-        fltk::app::add_timeout3(0.02, move |_| again.redraw());
+        let queued = Rc::clone(&st.again_queued);
+        fltk::app::add_timeout3(0.02, move |_| {
+            queued.set(false);
+            again.redraw();
+        });
     }
 }
 

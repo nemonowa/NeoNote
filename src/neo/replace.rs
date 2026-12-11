@@ -46,15 +46,71 @@ pub fn find_all_smart(text: &str, needle: &str) -> Vec<(usize, usize)> {
     hits
 }
 
+/// スマートケースの判定に使う「大文字を含むか」。正規表現では `\S` `\W` `\D` `\B` `\P{..}` のような
+/// バックスラッシュの後の文字と `\p{Lu}` の中括弧の中は、探す文字ではないので数えない。
+pub fn has_upper(pattern: &str, is_regex: bool) -> bool {
+    if !is_regex {
+        return pattern.bytes().any(|b| b.is_ascii_uppercase());
+    }
+    let b = pattern.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let next = b.get(i + 1).copied();
+            i += 2;
+            // \p{...} \P{...} \x{...} \u{...} の中括弧を飛ばす
+            if matches!(next, Some(b'p' | b'P' | b'x' | b'u')) && b.get(i) == Some(&b'{') {
+                while i < b.len() && b[i] != b'}' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b[i].is_ascii_uppercase() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// 正規表現・単語単位の検索。`pattern` が不正なら、利用者に見せる説明を Err で返す。
 /// `regex` が false なら `pattern` は文字どおりの文字列として扱う（単語単位だけ使いたいとき）。
 /// 空の一致（`a*` が何も無い所に一致するなど）は、置換で無限に増えるため数えない。
 /// 返す位置は UTF-8 の文字境界で、`find_all` と同じく、そのまま TextBuffer の位置に使える。
 /// `regex` crate は入力の長さに対して線形時間で動くので、危険なパターンを弾く処理は要らない。
+/// 同じ条件で続けて探す（1 文字打つごと・次へ・置換）ときに作り直さないよう、最後に作ったものを覚えておく。
 fn build_regex(pattern: &str, is_regex: bool, ignore_case: bool, whole_word: bool) -> Result<regex::Regex, String> {
+    type Key = (String, bool, bool, bool);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(Key, regex::Regex)>> = const { std::cell::RefCell::new(None) };
+    }
+    let key: Key = (pattern.to_string(), is_regex, ignore_case, whole_word);
+    if let Some(re) = LAST.with(|l| l.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, re)| re.clone())) {
+        return Ok(re);
+    }
+    let re = compile_regex(pattern, is_regex, ignore_case, whole_word)?;
+    LAST.with(|l| *l.borrow_mut() = Some((key, re.clone())));
+    Ok(re)
+}
+
+fn compile_regex(pattern: &str, is_regex: bool, ignore_case: bool, whole_word: bool) -> Result<regex::Regex, String> {
     let body = if is_regex { pattern.to_string() } else { regex::escape(pattern) };
-    let src = if whole_word { format!(r"\b(?:{body})\b") } else { body };
-    regex::RegexBuilder::new(&src).case_insensitive(ignore_case).size_limit(10 * 1024 * 1024).build().map_err(|e| e.to_string())
+    let src = if !whole_word {
+        body
+    } else if is_regex {
+        format!(r"\b(?:{body})\b")
+    } else {
+        // 文字どおりの検索: 端が文字（英数字・_）のときだけ、その外側が文字でないことを求める。
+        // 端が記号（#foo、foo()）なら、そちら側は隣が何でもよい（\b だと記号の前後で一致しなくなる）
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let head = if word(pattern.chars().next()) { r"\b{start-half}" } else { "" };
+        let tail = if word(pattern.chars().next_back()) { r"\b{end-half}" } else { "" };
+        format!("{head}(?:{body}){tail}")
+    };
+    // エディタの検索では ^ と $ は行の頭と行末（文書全体の頭と末尾だけだと、行ごとの置換ができない）
+    regex::RegexBuilder::new(&src).case_insensitive(ignore_case).multi_line(true).size_limit(10 * 1024 * 1024).build().map_err(|e| e.to_string())
 }
 
 pub fn find_all_regex(text: &str, pattern: &str, is_regex: bool, ignore_case: bool, whole_word: bool) -> Result<Vec<(usize, usize)>, String> {
@@ -87,6 +143,27 @@ pub fn regex_replacements(text: &str, pattern: &str, is_regex: bool, ignore_case
         out.push((m.start(), m.end(), s));
     }
     Ok(out)
+}
+
+/// `(start, end)` の一致 1 つだけの置換後の文字列（「置換」1 回で全部の置換文字列を作らないため）。
+/// その位置から探して同じ範囲に一致しなければ None。前後の文脈（`\b` など）は本文全体で判断する。
+pub fn replacement_at(text: &str, pattern: &str, is_regex: bool, ignore_case: bool, whole_word: bool, with: &str, at: (usize, usize)) -> Result<Option<String>, String> {
+    if pattern.is_empty() || at.0 >= at.1 || at.1 > text.len() || !text.is_char_boundary(at.0) {
+        return Ok(None);
+    }
+    let re = build_regex(pattern, is_regex, ignore_case, whole_word)?;
+    let Some(caps) = re.captures_at(text, at.0) else { return Ok(None) };
+    let m = caps.get(0).expect("group 0");
+    if (m.start(), m.end()) != at {
+        return Ok(None);
+    }
+    let mut s = String::new();
+    if is_regex {
+        caps.expand(with, &mut s);
+    } else {
+        s.push_str(with);
+    }
+    Ok(Some(s))
 }
 
 /// `regex_replacements` の結果を本文に適用する。
@@ -141,6 +218,15 @@ pub fn apply_replace(text: &str, hits: &[(usize, usize)], with: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caret_and_dollar_match_each_line() {
+        assert_eq!(find_all_regex("ab\nac\nb", "^a", true, false, false).unwrap(), vec![(0, 1), (3, 4)]);
+        let r = regex_replacements("x1\nx2\n", "$", true, false, false, ";").unwrap();
+        assert!(r.is_empty(), "空の一致は数えない");
+        let r = regex_replacements("x1\nx2", "(x\\d)$", true, false, false, "$1;").unwrap();
+        assert_eq!(r.iter().map(|t| t.2.as_str()).collect::<Vec<_>>(), vec!["x1;", "x2;"]);
+    }
 
     #[test]
     fn apply_replace_swaps_each_hit_and_keeps_the_rest() {
@@ -264,6 +350,37 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(find_all_regex(&evil, "(a+)+$", true, false, false).unwrap().is_empty());
         assert!(t.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn one_replacement_matches_the_full_list() {
+        let t = "2026-11-09 and 1999-01-02 x";
+        let all = regex_replacements(t, r"(\d+)-(\d+)", true, false, false, "$2/$1").unwrap();
+        for (s, e, w) in &all {
+            assert_eq!(replacement_at(t, r"(\d+)-(\d+)", true, false, false, "$2/$1", (*s, *e)).unwrap().as_deref(), Some(w.as_str()));
+        }
+        assert_eq!(replacement_at(t, r"(\d+)-(\d+)", true, false, false, "$2/$1", (1, 8)).unwrap(), None);
+        // 単語単位の \b は前の文字も見る
+        assert_eq!(replacement_at("concat cat", "cat", false, false, true, "dog", (3, 6)).unwrap(), None);
+        assert_eq!(replacement_at("concat cat", "cat", false, false, true, "dog", (7, 10)).unwrap().as_deref(), Some("dog"));
+        assert!(replacement_at("x", "(", true, false, false, "", (0, 1)).is_err());
+    }
+
+    #[test]
+    fn whole_word_works_when_the_needle_ends_in_a_symbol() {
+        assert_eq!(find_all_regex("x #tag y", "#tag", false, false, true).unwrap(), vec![(2, 6)]);
+        assert_eq!(find_all_regex("a#tag #tags", "#tag", false, false, true).unwrap(), vec![(1, 5)]);
+        assert_eq!(find_all_regex("call foo() foo", "foo()", false, false, true).unwrap(), vec![(5, 10)]);
+        assert_eq!(find_all_regex("xfoo()", "foo()", false, false, true).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn smart_case_ignores_escapes_in_regex() {
+        assert!(!has_upper(r"\S+\W\D\B", true));
+        assert!(!has_upper(r"\p{Lu}\x{41}", true));
+        assert!(has_upper(r"\sFoo", true));
+        assert!(has_upper(r"\S", false)); // 正規表現でなければ文字どおり
+        assert!(!has_upper(r"a\\", true));
     }
 
     #[test]

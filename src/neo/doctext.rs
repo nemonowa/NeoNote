@@ -4,7 +4,7 @@
 // 読むもの: 見出し・段落・リスト（記号だけ）・表（罫線つき）。docx / odt は本文を 1 区切り、pptx / odp はスライドごと、epub は章ごとに区切る。
 // 読まないもの: 書式（太字・色・フォント）、画像・図形・グラフ、ヘッダー・フッター、脚注・コメント、変更履歴の削除分、
 //   ふりがな（本文だけを出す）、スライドのノート、リストの番号、旧形式（doc / ppt）、パスワード付き。
-use crate::neo::book::{attr, entry_text, Ev, Xml};
+use crate::neo::book::{attr, entry_text, index_text, Ev, Xml};
 use crate::neo::sheet;
 use std::collections::HashMap;
 use std::path::Path;
@@ -169,7 +169,8 @@ impl Builder {
         } else if self.title {
             Block::Heading(2, text)
         } else if let Some(l) = item {
-            Block::Item(l, text)
+            // 深さはファイルに書かれた値（docx の ilvl など）なので、字下げを作る前に上限で抑える
+            Block::Item(l.min(MAX_LIST_DEPTH), text)
         } else {
             Block::Para(text)
         });
@@ -279,6 +280,9 @@ fn read_rels(bytes: &[u8], name: &str) -> HashMap<String, String> {
 }
 
 /// 見出しのスタイル名 → 段階。`Title` は 1、`heading 3` / `Heading3` は 3（6 まで）。
+/// リストの項目の字下げの上限（Word の段は 0〜8）。これより深い値は、この深さとして出す。
+const MAX_LIST_DEPTH: usize = 8;
+
 fn heading_level(name: &str) -> Option<u8> {
     let n = name.to_lowercase().replace(' ', "");
     if n == "title" {
@@ -440,6 +444,7 @@ fn read_pptx(bytes: &[u8]) -> Result<Text, String> {
         paths = (1..=MAX_SECTIONS).map(|i| format!("ppt/slides/slide{i}.xml")).collect();
     }
     let no_styles = HashMap::new();
+    let z = crate::neo::archive::ZipIndex::new(bytes)?; // スライドごとに目録を読み直さない
     let mut sections = Vec::new();
     let (mut total, mut truncated) = (0usize, false);
     for p in &paths {
@@ -447,7 +452,7 @@ fn read_pptx(bytes: &[u8]) -> Result<Text, String> {
             truncated = true;
             break;
         }
-        match entry_text(bytes, p) {
+        match index_text(&z, p) {
             Ok(x) => {
                 let blocks = parse_ooxml(&x, &no_styles);
                 total += section_chars(&blocks);
@@ -780,6 +785,7 @@ fn read_epub(bytes: &[u8]) -> Result<Text, String> {
             }
         }
     }
+    let z = crate::neo::archive::ZipIndex::new(bytes)?; // 章ごとに目録を読み直さない
     let mut sections = Vec::new();
     let (mut total, mut truncated) = (0usize, false);
     for idref in &spine {
@@ -789,7 +795,7 @@ fn read_epub(bytes: &[u8]) -> Result<Text, String> {
             break;
         }
         let path = resolve(base, &percent_decode(href));
-        let Ok(x) = entry_text(bytes, &path) else { continue };
+        let Ok(x) = index_text(&z, &path) else { continue };
         let blocks = parse_xhtml(&x);
         if blocks.is_empty() {
             continue; // 表紙など、画像だけの章
@@ -1020,6 +1026,16 @@ mod tests {
         assert_eq!(b[7], Block::Table(vec![vec!["h1".into(), "h2".into()], vec!["a b".into(), "in".into()]]));
         assert_eq!(b.len(), 8);
         assert!(!t.truncated);
+    }
+
+    #[test]
+    fn docx_huge_list_level_is_capped() {
+        // ilvl は書かれた値。巨大な値でも、字下げで巨大な文字列を作って落ちない
+        let x = r#"<w:document xmlns:w="w"><w:p><w:pPr><w:numPr><w:ilvl w:val="99999999999"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>deep</w:t></w:r></w:p></w:document>"#;
+        let z = make_zip(&[("word/document.xml", x)]);
+        let t = read(&z, Format::Docx).unwrap();
+        assert_eq!(t.sections[0], vec![Block::Item(MAX_LIST_DEPTH, "deep".into())]);
+        assert!(to_plain(&t).len() < 100);
     }
 
     #[test]

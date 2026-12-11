@@ -57,6 +57,9 @@ fn list_std(dir: &Path, out: &mut Vec<Item>) -> Result<usize, ()> {
             skipped += 1; // 名前を正しく書き戻せないので一覧に入れない
             continue;
         };
+        if ft.is_dir() && is_virtual_mount(dir, &name) {
+            continue;
+        }
         let (size, alloc, id) = if ft.is_dir() {
             (0, 0, ino(&ent))
         } else {
@@ -68,6 +71,25 @@ fn list_std(dir: &Path, out: &mut Vec<Item>) -> Result<usize, ()> {
         out.push(Item { name, dir: ft.is_dir(), size, alloc, id });
     }
     Ok(skipped)
+}
+
+/// Linux の `/proc` `/sys` `/dev` `/run`（中身が実際のファイルでない仮想のファイルシステム）か。
+/// `/` を走査したときに入ると、`/proc/kcore` のような巨大に見えるファイルや、終わらない木を数えてしまう。
+/// 別のファイルシステムが載っている（装置の番号が `/` と違う）時だけ飛ばす。
+#[cfg(target_os = "linux")]
+fn is_virtual_mount(dir: &Path, name: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if dir != Path::new("/") || !matches!(name, "proc" | "sys" | "dev" | "run") {
+        return false;
+    }
+    match (std::fs::metadata(dir), std::fs::metadata(dir.join(name))) {
+        (Ok(a), Ok(b)) => a.dev() != b.dev(),
+        _ => false,
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn is_virtual_mount(_: &Path, _: &str) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -245,7 +267,8 @@ mod win {
                 if first && matches!(e, ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION) {
                     return Err(Fallback::Unsupported);
                 }
-                return if first { Err(Fallback::Unreadable) } else { Ok(skipped) };
+                // 途中で読めなくなった: それまでの分は使うが、残りを読めなかったことを「飛ばした」に数える（黙って打ち切らない）
+                return if first { Err(Fallback::Unreadable) } else { Ok(skipped + 1) };
             }
             first = false;
             let b: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
@@ -327,6 +350,17 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_listing_leaves_out_proc_when_it_is_its_own_mount() {
+        assert!(!is_virtual_mount(Path::new("/tmp"), "proc"));
+        if is_virtual_mount(Path::new("/"), "proc") {
+            let mut out = Vec::new();
+            list_one(Path::new("/"), &mut out).unwrap();
+            assert!(!out.iter().any(|i| i.name == "proc"));
+        }
+    }
 
     #[test]
     fn lists_a_folder_with_ids_and_sizes() {

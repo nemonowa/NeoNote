@@ -89,6 +89,16 @@ fn dir_of(config_dir: &Path) -> PathBuf {
     config_dir.join(DIR)
 }
 
+/// 待ち受けのファイルを置いているプロセスの番号（古いファイルの分も含む。消してよいかの判断で、生きているかもしれない方に倒すため）。
+pub fn registered_pids(config_dir: &Path) -> std::collections::HashSet<u32> {
+    std::fs::read_dir(dir_of(config_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.path().file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()))
+        .collect()
+}
+
 /// 推測できない合言葉（OS が起動ごとに決める乱数の鍵を使う。外部の乱数の部品は使わない）。
 fn token() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -272,7 +282,10 @@ pub struct Peer {
 }
 
 fn talk(peer_addr: SocketAddr, token: &str, request: &[u8]) -> io::Result<String> {
-    let mut s = TcpStream::connect_timeout(&peer_addr, CONNECT_TIMEOUT)?;
+    // 接続そのものの失敗は「待ち受けていない」として返す。Windows は閉じたポートへの接続を RST の後も
+    // 再試行するため、だれもいないポートでも時間切れ (TimedOut) になり、忙しい相手と見分けがつかなくなる
+    let mut s = TcpStream::connect_timeout(&peer_addr, CONNECT_TIMEOUT)
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
     s.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(1)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     s.write_all(format!("{HELLO} {token}\n").as_bytes())?;
@@ -283,6 +296,11 @@ fn talk(peer_addr: SocketAddr, token: &str, request: &[u8]) -> io::Result<String
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no reply"));
     }
     Ok(line.trim_end().to_string())
+}
+
+/// 相手は生きていて、返事が遅いだけかもしれない失敗（読み書きの時間切れ）。
+fn is_slow(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
 fn parse_file(text: &str) -> Option<(u16, String)> {
@@ -310,6 +328,8 @@ pub fn peers(config_dir: &Path, my_pid: u32) -> Vec<Peer> {
                     out.push(Peer { pid, addr, token, last_focus });
                 }
             }
+            // 時間切れ: 相手が忙しい（大きなファイルの読み込み中など）だけかもしれない。ファイルは残し、今回は数えない
+            Err(e) if is_slow(&e) => {}
             // 接続できない・合言葉が合わない（ポートを別のプログラムが使っている）: 古いファイル
             Err(_) => {
                 let _ = std::fs::remove_file(&path);
@@ -404,6 +424,44 @@ mod tests {
 
     // 待ち受けは同じプロセスの中で立てるので、`peers` に自分の pid を除かせず、別の pid を渡して見つける
     const OTHER: u32 = 1;
+
+    #[test]
+    fn registered_pids_lists_the_window_files() {
+        let dir = tmp("pids");
+        let d = dir_of(&dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("123.txt"), "1\tx").unwrap();
+        std::fs::write(d.join("starting.lock"), "").unwrap();
+        assert_eq!(registered_pids(&dir), [123].into_iter().collect());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_window_keeps_its_file_and_a_dead_one_loses_it() {
+        let dir = tmp("slow");
+        let d = dir_of(&dir);
+        std::fs::create_dir_all(&d).unwrap();
+        // 受け付けるが返事をしない相手（忙しい窓の代わり）
+        let slow = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let slow_port = slow.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let c = slow.accept();
+            std::thread::sleep(REPLY_TIMEOUT + Duration::from_secs(2));
+            drop(c);
+        });
+        // だれも待ち受けていないポート
+        let dead_port = {
+            let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        std::fs::write(d.join("101.txt"), format!("{slow_port}\tsecret")).unwrap();
+        std::fs::write(d.join("102.txt"), format!("{dead_port}\tsecret")).unwrap();
+        assert!(peers(&dir, OTHER).is_empty());
+        assert!(d.join("101.txt").exists());
+        assert!(!d.join("102.txt").exists());
+        held.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn start_lock_serialises_and_clears_stale_marks() {

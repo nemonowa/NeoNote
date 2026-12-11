@@ -129,6 +129,11 @@ impl<R: Read + Seek> Ext<R> {
         }
         // グループ記述子の表は、スーパーブロックの次のブロックから
         let gdt = (first_data + 1) * bs;
+        // 表の大きさは書かれた値から出すので、イメージに収まるか先に確かめる（最大 1 GiB を確保してから読み損なわないように）
+        let image_len = r.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        if (base + gdt).saturating_add(groups * desc_size) > image_len {
+            return err("グループの数が不正です", "Invalid group count");
+        }
         let mut raw = vec![0u8; (groups * desc_size) as usize];
         read_at(&mut r, base + gdt, &mut raw)?;
         let tables = (0..groups as usize)
@@ -184,7 +189,8 @@ impl<R: Read + Seek> Ext<R> {
         let mut out = vec![0u64; n as usize];
         if ino.flags & FL_EXTENTS != 0 {
             let root = ino.block;
-            self.walk_extents(&root, 0, &mut out)?;
+            let mut seen = std::collections::HashSet::new();
+            self.walk_extents(&root, 0, &mut out, &mut seen)?;
         } else {
             let p = self.bs / 4;
             let word = |b: &[u8; 60], i: usize| u32le(b, i * 4) as u64;
@@ -229,7 +235,9 @@ impl<R: Read + Seek> Ext<R> {
         Ok(())
     }
 
-    fn walk_extents(&mut self, node: &[u8], depth_seen: u32, out: &mut [u64]) -> Result<(), String> {
+    /// `seen` は読んだ索引のブロック。正しい木では索引のブロックは 1 回しか指されないので、2 回目は壊れているとみなす
+    /// （全項目が同じ子を指す木で、読む回数が掛け算で増えて終わらなくならないように）。
+    fn walk_extents(&mut self, node: &[u8], depth_seen: u32, out: &mut [u64], seen: &mut std::collections::HashSet<u64>) -> Result<(), String> {
         if node.len() < 12 || u16le(node, 0) != 0xF30A || depth_seen > 6 {
             return err("エクステントが壊れています", "Broken extent tree");
         }
@@ -253,9 +261,12 @@ impl<R: Read + Seek> Ext<R> {
                 }
             } else {
                 let leaf = u32le(e, 4) as u64 | (u16le(e, 8) as u64) << 32;
+                if !seen.insert(leaf) {
+                    return err("エクステントが壊れています", "Broken extent tree");
+                }
                 let mut buf = vec![0u8; self.bs as usize];
                 self.read_block(leaf, &mut buf)?;
-                self.walk_extents(&buf, depth_seen + 1, out)?;
+                self.walk_extents(&buf, depth_seen + 1, out, seen)?;
             }
         }
         Ok(())
@@ -535,7 +546,15 @@ fn temp_root() -> std::path::PathBuf {
 fn safe_name(part: &str) -> String {
     let s: String = part.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') || c.is_control() { '_' } else { c }).collect();
     if s.is_empty() || s == "." || s == ".." {
-        "_".to_string()
+        return "_".to_string();
+    }
+    // Windows: 末尾の . と空白は消されてしまい、CON・NUL・COM1 などの予約名（拡張子つきも）は装置を指す
+    let s = if s.ends_with(['.', ' ']) { format!("{s}_") } else { s };
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{s}")
     } else {
         s
     }
@@ -853,6 +872,10 @@ mod tests {
         assert!(extract_to_temp(&img, "sub/deep/big.bin").is_err() == (5_000_000 > EXTRACT_MAX));
         assert_eq!(safe_name("a:b*c"), "a_b_c");
         assert_eq!(safe_name(".."), "_");
+        assert_eq!(safe_name("con.txt"), "_con.txt");
+        assert_eq!(safe_name("COM1"), "_COM1");
+        assert_eq!(safe_name("console.txt"), "console.txt");
+        assert_eq!(safe_name("a. "), "a. _");
         cleanup_temp();
         assert!(!temp_root().exists());
         let _ = std::fs::remove_dir_all(&fx.dir);

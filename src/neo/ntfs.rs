@@ -200,13 +200,21 @@ struct Rec {
 }
 
 /// レコード `no`（拡張レコードなら元のレコードへ）の属性を `recs` へ足す。
-fn absorb(recs: &mut [Rec], no: u64, rec: &[u8]) {
+/// `recs` は読んだ所まで伸ばす（`count` まで）。MFT の大きさは書かれた値なので、先に全部を確保しない
+/// （壊れたイメージで、数百 MB を確保してから読み損なわないように）。
+fn absorb(recs: &mut Vec<Rec>, count: usize, no: u64, rec: &[u8]) {
     let flags = u16le(rec, 0x16);
     if flags & 1 == 0 {
         return; // 使われていない
     }
     let base = u64le(rec, 0x20) & 0xFFFF_FFFF_FFFF;
     let owner = if base != 0 { base } else { no };
+    if owner as usize >= count {
+        return;
+    }
+    if recs.len() <= owner as usize {
+        recs.resize(owner as usize + 1, Rec::default());
+    }
     let Some(r) = recs.get_mut(owner as usize) else { return };
     if base == 0 {
         r.used = true;
@@ -344,7 +352,7 @@ impl<R: Read + Seek> Volume<R> {
     fn scan(&mut self, progress: &std::sync::atomic::AtomicUsize) -> Result<Vec<Rec>, String> {
         use std::sync::atomic::Ordering;
         let g = self.g;
-        let mut recs: Vec<Rec> = vec![Rec::default(); self.count];
+        let mut recs: Vec<Rec> = Vec::new();
         let mut no: u64 = 0;
         let mut buf = Vec::new();
         'outer: for (_, rs) in &self.mft_runs {
@@ -364,7 +372,7 @@ impl<R: Read + Seek> Volume<R> {
                         for k in 0..n {
                             let rec = &mut buf[k * g.record..(k + 1) * g.record];
                             if fixup(rec) {
-                                absorb(&mut recs, no + k as u64, rec);
+                                absorb(&mut recs, self.count, no + k as u64, rec);
                             }
                         }
                     } // 穴（ふつうは無い）

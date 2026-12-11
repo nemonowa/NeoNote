@@ -72,12 +72,21 @@ pub fn squarify_rows(sizes: &[u64], r: Rect) -> Vec<(Rect, usize)> {
     let mut row_no = 0usize;
     while i < areas.len() {
         let side = rest.w.min(rest.h);
+        // 列に足すたびに和・最大・最小を持ち越す（毎回列の全部を足し直すと、項目の多いフォルダで 2 乗の時間がかかる）
+        let (mut sum, mut mx, mut mn) = (areas[i], areas[i], areas[i]);
+        let mut cur = worst(sum, mx, mn, side);
         let mut j = i + 1;
-        while j < areas.len() && worst(&areas[i..=j], side) <= worst(&areas[i..j], side) {
+        while j < areas.len() {
+            let a = areas[j];
+            let (s2, mx2, mn2) = (sum + a, mx.max(a), mn.min(a));
+            let w = worst(s2, mx2, mn2, side);
+            if !(w <= cur) {
+                break; // 前と同じ比べ方（NaN のときも止める）
+            }
+            (sum, mx, mn, cur) = (s2, mx2, mn2, w);
             j += 1;
         }
         let row = &areas[i..j];
-        let sum: f64 = row.iter().sum();
         if rest.w >= rest.h {
             let cw = sum / rest.h;
             let mut y = rest.y;
@@ -103,10 +112,8 @@ pub fn squarify_rows(sizes: &[u64], r: Rect) -> Vec<(Rect, usize)> {
     out
 }
 
-/// 1 列に並べたときの、いちばん細長い四角の縦横比。
-fn worst(row: &[f64], side: f64) -> f64 {
-    let sum: f64 = row.iter().sum();
-    let (mx, mn) = row.iter().fold((0f64, f64::MAX), |(a, b), &x| (a.max(x), b.min(x)));
+/// 1 列に並べたときの、いちばん細長い四角の縦横比（列の面積の和・最大・最小から）。
+fn worst(sum: f64, mx: f64, mn: f64, side: f64) -> f64 {
     let s2 = side * side;
     (s2 * mx / (sum * sum)).max(sum * sum / (s2 * mn))
 }

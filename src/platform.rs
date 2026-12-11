@@ -68,6 +68,20 @@ fn spawn_detached(mut cmd: Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows では System32 の curl.exe を絶対パスで呼ぶ（同じフォルダや PATH の先に置かれた curl.exe を拾わない）。
+fn curl_program() -> std::ffi::OsString {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = Path::new(&root).join("System32").join("curl.exe");
+            if p.is_file() {
+                return p.into_os_string();
+            }
+        }
+    }
+    "curl".into()
+}
+
 /// OS の `curl` を、シェルを通さず窓を出さずに走らせる（依存を増やさないため、HTTP の部品は持たない）。
 /// http(s) 以外・大きすぎるもの（32 MiB 超）・20 秒を超えるものは失敗にする。`out` が None なら中身を標準出力で受け取る。
 fn curl(url: &str, out: Option<&Path>) -> io::Result<Vec<u8>> {
@@ -76,11 +90,16 @@ fn curl(url: &str, out: Option<&Path>) -> io::Result<Vec<u8>> {
 
 /// `curl` の、時間（秒）と大きさ（バイト）の上限を決めて走らせる形。
 fn curl_limited(url: &str, out: Option<&Path>, max_secs: u32, max_bytes: u64) -> io::Result<Vec<u8>> {
+    curl_run(url, out, max_secs, max_bytes, "=http,https")
+}
+
+/// `proto` は curl の --proto と --proto-redir に渡す（転送先で http に落とされないように、両方に同じものを渡す）。
+fn curl_run(url: &str, out: Option<&Path>, max_secs: u32, max_bytes: u64, proto: &str) -> io::Result<Vec<u8>> {
     if !is_http_url(url) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, crate::lang::tr("http(s) の URL ではありません", "Not an http(s) URL")));
     }
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--proto", "=http,https", "-A", "NeoNote"]);
+    let mut cmd = Command::new(curl_program());
+    cmd.args(["-fsSL", "--proto", proto, "--proto-redir", proto, "-A", "NeoNote"]);
     cmd.arg("--max-time").arg(max_secs.to_string()).arg("--max-filesize").arg(max_bytes.to_string());
     if let Some(dest) = out {
         cmd.arg("-o").arg(dest);
@@ -116,7 +135,10 @@ pub fn download(url: &str, dest: &Path) -> io::Result<()> {
 
 /// 新しい版の配布ファイルを `dest` に保存する（大きく遅いことがあるので、上限を広げる: 10 分・256 MiB）。
 pub fn download_release(url: &str, dest: &Path) -> io::Result<()> {
-    curl_limited(url, Some(dest), 600, 256 << 20).map(|_| ())
+    if !url.starts_with("https://") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, crate::lang::tr("https の URL ではありません", "Not an https URL")));
+    }
+    curl_run(url, Some(dest), 600, 256 << 20, "=https").map(|_| ())
 }
 
 /// URL の中身を文字として読む。
@@ -150,17 +172,32 @@ pub fn open_url(url: &str) -> io::Result<()> {
     spawn_detached(cmd)
 }
 
-/// Exec 行用に引用符で囲む（Desktop Entry 仕様: `"` `` ` `` `$` `\\` をバックスラッシュで逃がす）。
+/// Exec 行用に引用符で囲む。Desktop Entry 仕様では 2 段階: Exec の引用（`"` `` ` `` `$` `\` をバックスラッシュで逃がし、
+/// `%` は `%%`）をしてから、値全体に文字列の逃がし（`\` → `\\`、改行・タブ → `\n` `\t`）をかける。
 #[cfg(any(unix, test))]
 fn desktop_exec_quote(s: &str) -> String {
-    let mut out = String::from("\"");
+    let mut exec = String::from("\"");
     for c in s.chars() {
-        if matches!(c, '"' | '`' | '$' | '\\') {
-            out.push('\\');
+        match c {
+            '"' | '`' | '$' | '\\' => {
+                exec.push('\\');
+                exec.push(c);
+            }
+            '%' => exec.push_str("%%"),
+            _ => exec.push(c),
         }
-        out.push(c);
     }
-    out.push('"');
+    exec.push('"');
+    let mut out = String::with_capacity(exec.len());
+    for c in exec.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
     out
 }
 
@@ -289,6 +326,9 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
+    // ゴミ箱に入らない（大きすぎる・ネットワークのドライブなど）ときは、完全に消す前に確かめる
+    // （FOF_NOCONFIRMATION のこの場合だけを打ち消す。断ると fAnyOperationsAborted が立ち、下で失敗として返る）
+    const FOF_WANTNUKEWARNING: u16 = 0x4000;
     // 終わりは NUL 2 つ（複数のパスを並べる形式）
     let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
@@ -297,7 +337,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: std::ptr::null(),
-        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING,
         fAnyOperationsAborted: 0,
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
@@ -320,10 +360,22 @@ fn shell_text(b: &[u8]) -> String {
     Encoding::Utf8.decode(b).or_else(|_| Encoding::Windows31J.decode(b)).unwrap_or_else(|_| String::from_utf8_lossy(b).into_owned()).replace("\r\n", "\n")
 }
 
+/// コマンドを待つ上限（秒）。`ping -t` や `tail -f` のような終わらないコマンドでタブが戻らなくならないように。
+const RUN_MAX_SECS: u64 = 300;
+/// 受け取る出力の上限（標準出力と標準エラーの合計）。`yes` のようなコマンドでメモリを使い切らないように。
+const RUN_MAX_BYTES: usize = 16 << 20;
+
 /// 文字列をシェルのコマンドとして実行し、標準出力と標準エラーをまとめて返す（終わるまで待つ）。
 /// `cwd` のフォルダで実行する。入力は渡さない（入力を待つコマンドはすぐ終わる）。
+/// RUN_MAX_SECS を過ぎるか、出力が RUN_MAX_BYTES を超えたら、子のプロセスごと止めて、そこまでの出力に印を付けて返す。
 /// GUI を塞がないよう、呼び出し側でスレッドに載せること。
 pub fn run_shell(command: &str, cwd: &Path) -> io::Result<String> {
+    run_shell_limited(command, cwd, std::time::Duration::from_secs(RUN_MAX_SECS), RUN_MAX_BYTES)
+}
+
+fn run_shell_limited(command: &str, cwd: &Path, max_time: std::time::Duration, max_bytes: usize) -> io::Result<String> {
+    use std::io::Read;
+    use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc};
     #[cfg(target_os = "windows")]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -333,15 +385,82 @@ pub fn run_shell(command: &str, cwd: &Path) -> io::Result<String> {
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(command);
+        c.process_group(0); // 止めるとき、シェルが起こした子もまとめて止められるように
         c
     };
-    let out = cmd.current_dir(cwd).stdin(Stdio::null()).output()?;
-    let mut text = shell_text(&out.stdout);
-    text.push_str(&shell_text(&out.stderr));
-    if !out.status.success() {
-        if let Some(code) = out.status.code() {
+    let mut child = cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let total = Arc::new(AtomicUsize::new(0));
+    let over = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    let reader = |mut r: Box<dyn Read + Send>, is_err: bool| {
+        let (total, over, tx) = (total.clone(), over.clone(), tx.clone());
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let before = total.fetch_add(n, Ordering::Relaxed);
+                let room = max_bytes.saturating_sub(before);
+                out.extend_from_slice(&buf[..n.min(room)]);
+                if before + n > max_bytes {
+                    over.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            let _ = tx.send((is_err, out));
+        });
+    };
+    if let Some(o) = child.stdout.take() {
+        reader(Box::new(o), false);
+    }
+    if let Some(e) = child.stderr.take() {
+        reader(Box::new(e), true);
+    }
+    drop(tx);
+    let started = std::time::Instant::now();
+    let mut stopped = None;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        let why = if over.load(Ordering::Relaxed) {
+            Some(crate::lang::tr("出力が多すぎるため止めました", "Stopped: too much output"))
+        } else if started.elapsed() >= max_time {
+            Some(crate::lang::tr("時間がかかりすぎるため止めました", "Stopped: took too long"))
+        } else {
+            None
+        };
+        if let Some(w) = why {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            stopped = Some(w);
+            break None;
+        }
+        thread::sleep(std::time::Duration::from_millis(30));
+    };
+    // 出力を受け取る（子の子が出力をつかんだまま残っていても、待ち続けない）
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok((false, b)) => out = b,
+            Ok((true, b)) => err = b,
+            Err(_) => break,
+        }
+    }
+    let mut text = shell_text(&out);
+    text.push_str(&shell_text(&err));
+    if let Some(w) = stopped {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("[{w}]\n"));
+    } else if let Some(st) = status.filter(|st| !st.success()) {
+        if let Some(code) = st.code() {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -349,6 +468,24 @@ pub fn run_shell(command: &str, cwd: &Path) -> io::Result<String> {
         }
     }
     Ok(text)
+}
+
+/// シェルと、シェルが起こした子を止める。
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let taskkill = std::env::var_os("SystemRoot").map(|r| Path::new(&r).join("System32").join("taskkill.exe")).filter(|p| p.is_file());
+        if let Some(t) = taskkill {
+            let _ = Command::new(t).args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // process_group(0) で、シェルの番号がそのまま組の番号になっている
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
 }
 
 /// バイナリに埋め込んだ既定フォント（NeoFont）。
@@ -389,12 +526,22 @@ pub fn cleanup_cache() {
         let remove = |p: &Path| {
             let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
         };
-        if let Some(root) = crate::neo::config::path().and_then(|p| p.parent().map(|d| d.join("cache"))) {
+        let config_dir = crate::neo::config::path().and_then(|p| p.parent().map(Path::to_path_buf));
+        // 動いているウィンドウ（待ち受けのファイルがある）の展開先 `extract/<番号>`・`download/<番号>-…` は、
+        // 古くても消さない（何日も開いたままの窓が使っている）
+        let mut live = config_dir.as_deref().map(crate::neo::ipc::registered_pids).unwrap_or_default();
+        live.insert(std::process::id());
+        let in_use = |name: &str| name.split(['-', '.']).next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|pid| live.contains(&pid));
+        if let Some(root) = config_dir.map(|d| d.join("cache")) {
             for kind in std::fs::read_dir(&root).into_iter().flatten().flatten() {
                 if kind.file_name() == "font" {
                     continue;
                 }
+                let per_process = kind.file_name() == "extract" || kind.file_name() == "download";
                 for e in std::fs::read_dir(kind.path()).into_iter().flatten().flatten() {
+                    if per_process && in_use(&e.file_name().to_string_lossy()) {
+                        continue;
+                    }
                     if old(&e.path()) {
                         remove(&e.path());
                     }
@@ -424,10 +571,21 @@ fn is_legacy_temp_name(name: &str) -> bool {
     matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if digits(a) && digits(b)) && rest.contains('.')
 }
 
+/// 同梱フォントを `dir` に置き、そのパスを返す。名前に版と大きさを入れ、同じ名前で同じ大きさのファイルがあれば
+/// そのまま使う（起動のたびに約 10 MB を読んで比べない。書くのは一時ファイル→リネームなので、書きかけは残らない）。
 fn bundled_font_in(dir: &Path) -> io::Result<PathBuf> {
-    let path = dir.join("NeoFont.ttf");
-    if std::fs::read(&path).map(|b| b == BUNDLED_FONT).unwrap_or(false) {
+    let path = dir.join(format!("NeoFont-{}-{}.ttf", env!("CARGO_PKG_VERSION"), BUNDLED_FONT.len()));
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == BUNDLED_FONT.len() as u64) {
         return Ok(path);
+    }
+    // 前の版が置いたフォントは、しばらく使われていなければ消す（動いている古い版が読んでいるかもしれないので、すぐには消さない）
+    let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let stale = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
+        if name.starts_with("NeoFont") && name.ends_with(".ttf") && e.path() != path && stale {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
     std::fs::create_dir_all(dir)?;
     // 一時ファイル→リネーム（同時に起動した別のプロセスに、書きかけを読ませない）
@@ -436,7 +594,7 @@ fn bundled_font_in(dir: &Path) -> io::Result<PathBuf> {
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         // 別プロセスが先に置いていた（Windows では上書きリネームが失敗しうる）なら、それを使う
-        if !std::fs::read(&path).map(|b| b == BUNDLED_FONT).unwrap_or(false) {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() == BUNDLED_FONT.len() as u64) {
             return Err(e);
         }
     }
@@ -487,7 +645,8 @@ fn local_fields(secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
         fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
     }
     // FILETIME は 1601-01-01 からの 100 ナノ秒単位
-    let ticks = (secs + 11_644_473_600) as u64 * 10_000_000;
+    // 1601 年より前・遠すぎる未来は表せない（桁あふれで別の日時にしない）
+    let ticks = u64::try_from(secs.checked_add(11_644_473_600)?).ok()?.checked_mul(10_000_000)?;
     let ft = FileTime { low: ticks as u32, high: (ticks >> 32) as u32 };
     let mut local = FileTime { low: 0, high: 0 };
     let mut st = SystemTime::default();
@@ -653,7 +812,10 @@ mod tests {
     #[test]
     fn desktop_exec_is_quoted_and_escaped() {
         assert_eq!(desktop_exec_quote("/opt/my apps/neonote"), "\"/opt/my apps/neonote\"");
-        assert_eq!(desktop_exec_quote("/a/$b\"c"), "\"/a/\\$b\\\"c\"");
+        // Exec の引用で \$ \" になり、文字列の逃がしで \ が \\ になる
+        assert_eq!(desktop_exec_quote("/a/$b\"c"), r#""/a/\\$b\\"c""#);
+        assert_eq!(desktop_exec_quote("/a\\b/100%"), r#""/a\\\\b/100%%""#);
+        assert_eq!(desktop_exec_quote("/a\nb"), r#""/a\nb""#);
         let e = desktop_entry(Path::new("/opt/my apps/neonote"));
         assert!(e.contains("Exec=\"/opt/my apps/neonote\" %F\n") && e.starts_with("[Desktop Entry]\n"));
     }
@@ -674,3 +836,23 @@ mod tests {
 
 #[cfg(not(windows))]
 pub fn allow_foreground_window() {}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod run_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn run_shell_stops_long_and_noisy_commands() {
+        let dir = std::env::temp_dir();
+        assert_eq!(run_shell_limited("echo hi", &dir, Duration::from_secs(10), 1 << 20).unwrap(), "hi\n");
+        let t = std::time::Instant::now();
+        let r = run_shell_limited("sleep 30", &dir, Duration::from_millis(300), 1 << 20).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10), "止まらなかった");
+        assert!(r.contains('['));
+        let r = run_shell_limited("yes", &dir, Duration::from_secs(20), 1 << 16).unwrap();
+        assert!(r.len() <= (1 << 16) + 200);
+        assert!(r.trim_end().ends_with(']'));
+        assert!(run_shell_limited("exit 3", &dir, Duration::from_secs(10), 1 << 20).unwrap().contains("[exit code 3]"));
+    }
+}

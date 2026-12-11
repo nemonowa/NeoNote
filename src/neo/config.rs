@@ -145,6 +145,7 @@ pub fn hex_of((r, g, b): (u8, u8, u8)) -> String {
 pub fn parse(text: &str) -> Config {
     let mut cfg = Config::default();
     let mut custom: [Option<(u8, u8, u8)>; 5] = [None; 5];
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text); // メモ帳などが付ける BOM（付いたままだと 1 行目のキーが読めない）
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -202,6 +203,7 @@ fn value(p: &Path) -> Option<String> {
 /// `existing`（今のファイルの中身）のうち、キーの行だけを `cfg` で置き換えた全文を返す。
 /// コメント・空行・知らないキーはそのまま。無いキーは末尾に足す。
 pub fn render(existing: &str, cfg: &Config) -> String {
+    let existing = existing.strip_prefix('\u{feff}').unwrap_or(existing); // BOM の付いた 1 行目も、キーの行として扱う
     let recent_lines: Vec<String> = cfg.recent.iter().take(recent::MAX).filter_map(|p| value(p)).map(|s| format!("recent={s}")).collect();
     let history_lines: Vec<String> = cfg.history.iter().take(pathlog::MAX).filter_map(|p| value(p)).map(|s| format!("history={s}")).collect();
     let session_lines: Vec<String> = cfg.session.iter().take(SESSION_MAX).filter_map(|p| value(p)).map(|s| format!("session={s}")).collect();
@@ -253,7 +255,9 @@ pub fn render(existing: &str, cfg: &Config) -> String {
                 seen_pin = true;
             }
             Some(k) if CUSTOM_KEYS.contains(&k) => {
-                if !seen_custom {
+                if custom_lines.is_empty() {
+                    out.push(line.to_string()); // 5 色そろっていない（書きかけの）行は、消さずに残す
+                } else if !seen_custom {
                     out.extend(custom_lines.iter().cloned());
                 }
                 seen_custom = true;
@@ -399,7 +403,12 @@ pub fn load(path: &Path) -> Config {
 /// 今のファイルに `cfg` を反映して書く。中身が変わらないときは書かない。
 /// フォルダが無ければ作る。成功したら、書いたか（true）を返す。
 pub fn save(path: &Path, cfg: &Config) -> io::Result<bool> {
-    let existing = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    // 無いとき以外で読めなかったら書かない（空として書くと、手で書いた行やほかのウィンドウのセッションが消える）
+    let existing = match std::fs::read(path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let next = render(&existing, cfg);
     if next == existing {
         return Ok(false);
@@ -417,6 +426,25 @@ mod tests {
 
     fn cfg() -> Config {
         Config { autosave: true, wrap: true, gutter_pin: true, side_pin: false, side_w: None, archive_view: None, gutter_extra: None, backup: true, light: true, theme: Some("light".into()), custom: None, lang: "ja".into(), size: Some(18), font: Some(PathBuf::from("/f/Mono.ttf")), recent: vec![PathBuf::from("/a/1.txt"), PathBuf::from("/a/2.txt")], history: vec![PathBuf::from("/h/1.txt"), PathBuf::from("/h/2.txt"), PathBuf::from("/h/3.txt")], session: vec![PathBuf::from("/s/1.txt"), PathBuf::from("/s/2.txt")], session_active: Some(PathBuf::from("/s/2.txt")) }
+    }
+
+    #[test]
+    fn a_bom_does_not_hide_the_first_key() {
+        let text = "\u{feff}autosave=true\nwrap=false\n";
+        let cfg = parse(text);
+        assert!(cfg.autosave);
+        let out = render(text, &cfg);
+        assert_eq!(out.matches("autosave=").count(), 1); // 末尾に増えない
+        assert_eq!(render(&out, &cfg), out);
+    }
+
+    #[test]
+    fn unfinished_custom_colours_are_kept() {
+        let text = "custom_main=#101010\ncustom_sub=#202020\n";
+        let cfg = parse(text);
+        assert!(cfg.custom.is_none());
+        let out = render(text, &cfg);
+        assert!(out.contains("custom_main=#101010") && out.contains("custom_sub=#202020"));
     }
 
     #[test]

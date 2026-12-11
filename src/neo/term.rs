@@ -10,9 +10,34 @@ pub fn prompt(cwd: &Path) -> String {
 }
 
 /// 最後の行からコマンドを取り出す。印が消されていたら行全体をコマンドとみなす。
+/// 印が一部だけ書き換わっている（`/wor> ls` のように道筋の字が欠けた）ときも、印の部分は外す。
+/// 外さないと `/wor> ls` がシェルに渡り、`>` が書き出し先の指定になって `ls` というファイルを上書きしてしまう。
 pub fn command_of(line: &str, cwd: &Path) -> String {
     let p = prompt(cwd);
-    line.strip_prefix(p.as_str()).unwrap_or(line).trim().to_string()
+    if let Some(rest) = line.strip_prefix(p.as_str()) {
+        return rest.trim().to_string();
+    }
+    if let Some((head, rest)) = line.split_once("> ") {
+        if looks_like_damaged_prompt(head, &cwd.display().to_string()) {
+            return rest.trim().to_string();
+        }
+    }
+    line.trim().to_string()
+}
+
+/// `head`（最初の `> ` の前）が、壊れた印らしいか: 絶対パスの形で、`>` の直前に空白が無く、
+/// 空白を含むなら今のフォルダと先頭の半分以上が同じ（`/bin/echo a > b` のようなコマンドは印とみなさない）。
+fn looks_like_damaged_prompt(head: &str, cwd: &str) -> bool {
+    let b = head.as_bytes();
+    let absolute = head.starts_with(['/', '~', '\\']) || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'));
+    if !absolute || head.ends_with(char::is_whitespace) {
+        return false;
+    }
+    if !head.contains(char::is_whitespace) {
+        return true;
+    }
+    let same = head.chars().zip(cwd.chars()).take_while(|(a, c)| a == c).count();
+    same * 2 >= cwd.chars().count().max(1)
 }
 
 /// `cd` の行なら、移る先（`cd` だけなら None を包んで返す: いまのフォルダを知らせるだけ）。`cd` でなければ None。
@@ -97,6 +122,12 @@ mod tests {
         assert_eq!(command_of("/work> ls -l ", cwd), "ls -l");
         assert_eq!(command_of("echo hi", cwd), "echo hi", "印が消されていたら行全体");
         assert_eq!(command_of("/work> ", cwd), "");
+        // 印の字が欠けても、印の部分はシェルに渡さない（`>` で ls というファイルを作らない）
+        assert_eq!(command_of("/wor> ls", cwd), "ls");
+        assert_eq!(command_of("C:\\wor> dir", cwd), "dir");
+        // 書き出しを使うコマンドはそのまま
+        assert_eq!(command_of("echo a > b", cwd), "echo a > b");
+        assert_eq!(command_of("/bin/echo a > b", cwd), "/bin/echo a > b");
     }
 
     #[test]

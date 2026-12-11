@@ -25,6 +25,8 @@ pub struct Loaded {
     pub nbt: Option<nbt::NbtFile>,
     /// リージョンファイル（.mca）のチャンクの一覧を読んだ（text は一覧。保存はしない）。
     pub region: bool,
+    /// 本文を読んでいない（音声・動画・フォントの Preview）。text は空なので、保存してはいけない。
+    pub unread: bool,
 }
 
 /// ファイルの更新時刻と大きさ。開いた（保存した）時点と今を比べて、外部での書き換えを見つける。
@@ -54,7 +56,37 @@ pub enum Mode {
 fn hex_loaded(bytes: &[u8]) -> Loaded {
     let truncated = bytes.len() > hex::MAX_BYTES;
     let shown = &bytes[..bytes.len().min(hex::MAX_BYTES)];
-    Loaded { text: hex::format(shown), encoding: Encoding::Utf8, bom: false, auto: false, hex: true, truncated, stamp: None, nbt: None, region: false }
+    Loaded { text: hex::format(shown), encoding: Encoding::Utf8, bom: false, auto: false, hex: true, truncated, stamp: None, nbt: None, region: false, unread: false }
+}
+
+/// 文字として開く大きさの上限。これより大きいものは、自動判定なら HEX（先頭だけ・保存不可）で開く。
+pub const MAX_TEXT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 大きさを先に確かめてから全体を読む（巨大なファイルでメモリを使い切らないため）。
+/// `max` を超えていれば読まずにエラーにする。
+pub fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = fs::File::open(path).map_err(|e| format!("{}\n{e}", path.display()))?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max {
+        return Err(too_large(path, max));
+    }
+    // 読んでいる間に伸びても上限で止める
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(max + 1).read_to_end(&mut buf).map_err(|e| format!("{}\n{e}", path.display()))?;
+    if buf.len() as u64 > max {
+        return Err(too_large(path, max));
+    }
+    Ok(buf)
+}
+
+fn too_large(path: &Path, max: u64) -> String {
+    let mib = max / 1024 / 1024;
+    if crate::lang::is_en() {
+        format!("{}\nThe file is too large (limit {mib} MiB).", path.display())
+    } else {
+        format!("{}\nファイルが大きすぎます（上限 {mib} MiB）。", path.display())
+    }
 }
 
 fn load_hex(path: &Path) -> Result<Loaded, String> {
@@ -77,17 +109,22 @@ fn load_inner(path: &Path, forced: Option<Mode>) -> Result<Loaded, String> {
     if forced == Some(Mode::Hex) {
         return load_hex(path);
     }
-    let bytes = fs::read(path).map_err(|e| format!("{}\n{e}", path.display()))?;
+    let big = fs::metadata(path).map(|m| m.len() > MAX_TEXT_BYTES).unwrap_or(false);
+    if big && forced.is_none() {
+        // 全部読むとメモリを使い切るので、先頭だけを HEX で開く（保存はできない）
+        return load_hex(path);
+    }
+    let bytes = read_capped(path, MAX_TEXT_BYTES)?;
     if forced.is_none() {
         // NBT・リージョンとして読めなければ、ふつうのファイルとして開く（文字か HEX）
         if region::is_region_path(path) {
             if let Ok(entries) = region::list(&bytes) {
                 let text = region::listing(path, &entries, |t| crate::platform::local_datetime(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64)));
-                return Ok(Loaded { text, encoding: Encoding::Utf8, bom: false, auto: true, hex: false, truncated: false, stamp: None, nbt: None, region: true });
+                return Ok(Loaded { text, encoding: Encoding::Utf8, bom: false, auto: true, hex: false, truncated: false, stamp: None, nbt: None, region: true, unread: false });
             }
         } else if nbt::is_nbt_path(path) {
             if let Ok((file, text)) = nbt::open(&bytes) {
-                return Ok(Loaded { text, encoding: Encoding::Utf8, bom: false, auto: true, hex: false, truncated: false, stamp: None, nbt: Some(file), region: false });
+                return Ok(Loaded { text, encoding: Encoding::Utf8, bom: false, auto: true, hex: false, truncated: false, stamp: None, nbt: Some(file), region: false, unread: false });
             }
         }
     }
@@ -101,7 +138,16 @@ fn load_inner(path: &Path, forced: Option<Mode>) -> Result<Loaded, String> {
     let skip = if bom { encoding::bom_len(encoding, &bytes) } else { 0 };
     let body = &bytes[skip..];
     match encoding.decode(body) {
-        Ok(text) => Ok(Loaded { text, encoding, bom, auto, hex: false, truncated: false, stamp: None, nbt: None, region: false }),
+        // 編集欄（FLTK）は NUL で文字列を切るので、NUL を含む本文は文字として開かない（保存で後ろが消える）
+        Ok(text) if text.contains('\0') => match forced {
+            None => Ok(Loaded { auto: true, ..hex_loaded(&bytes) }),
+            Some(_) => Err(if crate::lang::is_en() {
+                format!("{}\nThe file contains NUL characters and cannot be edited as text.\nPlease open it in HEX.", path.display())
+            } else {
+                format!("{}\nNUL 文字を含むため、文字として編集できません。\nHEX で開いてください。", path.display())
+            }),
+        },
+        Ok(text) => Ok(Loaded { text, encoding, bom, auto, hex: false, truncated: false, stamp: None, nbt: None, region: false, unread: false }),
         Err(off) => Err(if crate::lang::is_en() { format!(
             "{}\nCannot read as {} (invalid at byte {}).\nPlease choose a different character encoding.",
             path.display(),
@@ -129,6 +175,21 @@ pub fn encode_for_save(text: &str, enc: Encoding, bom: bool) -> encoding::Encode
 /// 一時ファイルの名前にプロセスの番号を入れる: ウィンドウ（プロセス）が複数あって、同じファイル（設定など）を
 /// 同時に書いても、互いの一時ファイルを横取りしてリネームに失敗することがない。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // シンボリックリンクはリンク先に書く（一時ファイルを rename すると、リンクが普通のファイルに置き換わる）
+    let resolved;
+    let path = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        match fs::canonicalize(path) {
+            Ok(p) => {
+                resolved = p;
+                resolved.as_path()
+            }
+            Err(_) => path, // リンク切れ: 今までどおり、その名前に書く
+        }
+    } else {
+        path
+    };
+    #[cfg(unix)]
+    let perms = fs::metadata(path).ok().map(|m| m.permissions());
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".neonote.{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
@@ -138,6 +199,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        // 元のファイルの権限を引き継ぐ（0600 の秘密のファイルが umask の権限に戻らないように）
+        #[cfg(unix)]
+        if let Some(p) = &perms {
+            fs::set_permissions(&tmp, p.clone())?;
+        }
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -183,10 +249,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_capped_refuses_files_over_the_limit_and_huge_files_open_as_hex() {
+        let d = std::env::temp_dir().join(format!("neonote-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let small = d.join("small.bin");
+        fs::write(&small, b"hello").unwrap();
+        assert_eq!(read_capped(&small, 5).unwrap(), b"hello");
+        assert!(read_capped(&small, 4).is_err());
+        // 上限より大きいファイル（中身の無い疎なファイル）は、全部読まずに HEX で開く
+        let big = d.join("big.txt");
+        fs::File::create(&big).unwrap().set_len(MAX_TEXT_BYTES + 1).unwrap();
+        let l = load(&big, None).unwrap();
+        assert!(l.hex && l.truncated);
+        assert!(load(&big, Some(Mode::Text(Encoding::Utf8))).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("neonote-wa-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let target = d.join("secret.txt");
+        fs::write(&target, "a").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn word_count_splits_on_any_whitespace() {
         assert_eq!(word_count(""), 0);
         assert_eq!(word_count("  a b\t\nc  "), 3);
         assert_eq!(word_count("日本語 です\r\nok"), 3);
+    }
+
+    #[test]
+    fn nul_after_detect_window_opens_as_hex() {
+        // 判定は先頭 8 KiB だけを見る。その後ろの NUL を文字として開くと、編集欄が NUL で切って保存で後ろが消える
+        let d = temp_dir("nul");
+        let p = d.join("late-nul.txt");
+        let mut bytes = vec![b'a'; 10_000];
+        bytes[9_000] = 0;
+        fs::write(&p, &bytes).unwrap();
+        let l = load(&p, None).unwrap();
+        assert!(l.hex);
+        assert!(load(&p, Some(Mode::Text(Encoding::Utf8))).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn temp_dir(name: &str) -> PathBuf {

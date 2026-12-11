@@ -132,20 +132,27 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
     b.finish()
 }
 
-fn crc_table() -> [u32; 256] {
+const fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
-    for (n, e) in t.iter_mut().enumerate() {
+    let mut n = 0;
+    while n < 256 {
         let mut c = n as u32;
-        for _ in 0..8 {
+        let mut k = 0;
+        while k < 8 {
             c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
         }
-        *e = c;
+        t[n] = c;
+        n += 1;
     }
     t
 }
 
+/// 表は 1 度だけ（コンパイル時に）作る。呼ぶたびに作り直さない。
+static CRC_TABLE: [u32; 256] = crc_table();
+
 pub fn crc32(data: &[u8]) -> u32 {
-    let t = crc_table();
+    let t = &CRC_TABLE;
     !data.iter().fold(!0u32, |c, &b| t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8))
 }
 
@@ -199,7 +206,15 @@ pub fn gunzip(b: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     if flags & 2 != 0 {
         p += 2;
     }
-    inflate::inflate(b.get(p..).ok_or(crate::lang::tr("gzip が途中で切れています", "gzip data is truncated"))?, max_out)
+    let body = b.get(p..).ok_or(crate::lang::tr("gzip が途中で切れています", "gzip data is truncated"))?;
+    let (out, used) = inflate::inflate_end(body, max_out)?;
+    // 後ろの 8 バイト: 中身の CRC-32 と、長さ（2^32 で割った余り）。壊れた中身を黙って使わない
+    let tail = body.get(used..used + 8).ok_or(crate::lang::tr("gzip が途中で切れています", "gzip data is truncated"))?;
+    let (crc, len) = (u32::from_le_bytes(tail[..4].try_into().expect("4")), u32::from_le_bytes(tail[4..].try_into().expect("4")));
+    if crc != crc32(&out) || len != out.len() as u32 {
+        return Err(crate::lang::tr("gzip が壊れています（検査値が合いません）", "gzip data is corrupt (checksum mismatch)").into());
+    }
+    Ok(out)
 }
 
 /// zlib を解凍する。
@@ -210,7 +225,12 @@ pub fn unzlib(b: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     if b[1] & 0x20 != 0 {
         return Err(crate::lang::tr("zlib の辞書付きの形式には対応していません", "zlib streams with a preset dictionary are not supported").into());
     }
-    inflate::inflate(&b[2..], max_out)
+    let (out, used) = inflate::inflate_end(&b[2..], max_out)?;
+    let tail = b.get(2 + used..2 + used + 4).ok_or(crate::lang::tr("zlib が途中で切れています", "zlib data is truncated"))?;
+    if u32::from_be_bytes(tail.try_into().expect("4")) != adler32(&out) {
+        return Err(crate::lang::tr("zlib が壊れています（検査値が合いません）", "zlib data is corrupt (checksum mismatch)").into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -222,6 +242,26 @@ mod tests {
         v.extend((0..5000u32).map(|i| (i * 7 % 251) as u8));
         v.extend(vec![0u8; 3000]);
         v
+    }
+
+    #[test]
+    fn checksums_and_lengths_are_checked() {
+        let data = sample();
+        let mut g = gzip(&data);
+        assert_eq!(gunzip(&g, usize::MAX).unwrap(), data);
+        let n = g.len();
+        g[n - 8] ^= 1; // CRC を壊す
+        assert!(gunzip(&g, usize::MAX).is_err());
+        g[n - 8] ^= 1;
+        g[n - 1] ^= 1; // 長さを壊す
+        assert!(gunzip(&g, usize::MAX).is_err());
+        assert!(gunzip(&gzip(&data)[..n - 3], usize::MAX).is_err()); // 後ろが切れている
+        let mut z = zlib(&data);
+        assert_eq!(unzlib(&z, usize::MAX).unwrap(), data);
+        let m = z.len();
+        z[m - 1] ^= 1;
+        assert!(unzlib(&z, usize::MAX).is_err());
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
     }
 
     #[test]

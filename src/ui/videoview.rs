@@ -199,6 +199,9 @@ impl VideoView {
                 if let Some(p) = &st.player {
                     p.seek(s.value());
                 }
+                drop(st);
+                v2.refresh();
+                v2.arm();
             });
         }
         {
@@ -345,6 +348,7 @@ impl VideoView {
         }
         drop(st);
         self.refresh();
+        self.arm();
     }
 
     /// 前後へ `secs` 秒動かす（矢印キー）。
@@ -353,6 +357,7 @@ impl VideoView {
             p.seek(p.time() + secs);
         }
         self.refresh();
+        self.arm();
     }
 
     fn arm(&self) {
@@ -367,6 +372,13 @@ impl VideoView {
                 return;
             }
             v.refresh();
+            // miniaudio で鳴らす音声は、一時停止中・鳴らし終えた後は回し続けない（再生・移動の操作で arm し直す）。
+            // Media Foundation は読み込みが終わるまで止まって見え、読み込み後に映像の大きさを合わせるので回し続ける
+            let idle = v.st.borrow().player.as_ref().is_none_or(|p| matches!(p, Media::Mini(_)) && (p.is_paused() || p.is_ended()));
+            if idle {
+                v.st.borrow_mut().ticking = false;
+                return;
+            }
             app::repeat_timeout3(TICK, h);
         });
     }

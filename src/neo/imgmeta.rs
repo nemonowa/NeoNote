@@ -106,11 +106,18 @@ pub fn read(bytes: &[u8]) -> Result<(Format, String), String> {
         }
         Some(Format::Jpeg) => {
             let items: Vec<(String, String)> =
-                jpeg_segments(bytes)?.iter().filter(|s| s.marker == 0xFE).map(|s| ("comment".to_string(), String::from_utf8_lossy(s.data).into_owned())).collect();
+                jpeg_segments(bytes)?.iter().filter(|s| s.marker == 0xFE).map(|s| ("comment".to_string(), comment_text(s.data))).collect();
             Ok((Format::Jpeg, format!("{HELP_JPEG}{}", format_lines(&items))))
         }
         None => Err(crate::lang::tr("PNG / JPEG ではありません", "Not a PNG / JPEG file").into()),
     }
+}
+
+/// JPEG のコメントの文字。UTF-8 でなければ Shift_JIS（Windows-31J）として読む（日本のカメラ・ソフトに多い）。
+/// どちらでもなければ、読めない所を U+FFFD にする。
+fn comment_text(d: &[u8]) -> String {
+    use super::encoding::Encoding;
+    Encoding::Utf8.decode(d).or_else(|_| Encoding::Windows31J.decode(d)).unwrap_or_else(|_| String::from_utf8_lossy(d).into_owned())
 }
 
 /// 編集した文字を画像のバイト列へ書き戻す（メタデータ以外はそのまま）。
@@ -128,6 +135,8 @@ pub fn write(bytes: &[u8], text: &str) -> Result<Vec<u8>, String> {
 struct Chunk<'a> {
     kind: [u8; 4],
     data: &'a [u8],
+    /// 長さ・種類・中身・CRC の全体（書き戻すとき、変えないチャンクはこのまま写す）。
+    raw: &'a [u8],
 }
 
 fn png_chunks(b: &[u8]) -> Result<Vec<Chunk<'_>>, String> {
@@ -140,7 +149,7 @@ fn png_chunks(b: &[u8]) -> Result<Vec<Chunk<'_>>, String> {
         if end + 4 > b.len() {
             return Err(crate::lang::tr("PNG が壊れています（チャンクが途中で切れています）", "Broken PNG (chunk is truncated)").into());
         }
-        v.push(Chunk { kind, data: &b[i + 8..end] });
+        v.push(Chunk { kind, data: &b[i + 8..end], raw: &b[i..end + 4] });
         i = end + 4;
         if kind == *b"IEND" {
             break;
@@ -175,23 +184,12 @@ fn itxt_chunk(d: &[u8]) -> Option<(String, String)> {
     Some((latin1(&d[..z]), String::from_utf8_lossy(&rest[z3 + 1..]).into_owned()))
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-    }
-    !c
-}
-
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = out.len();
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
-    let crc = crc32(&out[start..]);
+    let crc = super::deflate::crc32(&out[start..]);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
@@ -227,7 +225,8 @@ fn write_png(b: &[u8], items: &[(String, String)]) -> Result<Vec<u8>, String> {
             }
         }
         if !editable {
-            push_chunk(&mut out, &c.kind, c.data);
+            // 変えないチャンクは元のバイトのまま（画像データの CRC を 1 ビットずつ計算し直さない）
+            out.extend_from_slice(c.raw);
         }
     }
     Ok(out)
@@ -273,6 +272,7 @@ fn jpeg_split(b: &[u8]) -> Result<(Vec<Segment<'_>>, usize), String> {
 
 fn write_jpeg(b: &[u8], items: &[(String, String)]) -> Result<Vec<u8>, String> {
     let (segs, sos) = jpeg_split(b)?;
+    let originals: Vec<(String, &[u8])> = segs.iter().filter(|s| s.marker == 0xFE).map(|s| (comment_text(s.data), s.data)).collect();
     let mut out = Vec::with_capacity(b.len() + 256);
     out.extend_from_slice(&b[..2]); // SOI
     let put_comments = |out: &mut Vec<u8>| -> Result<(), String> {
@@ -280,12 +280,14 @@ fn write_jpeg(b: &[u8], items: &[(String, String)]) -> Result<Vec<u8>, String> {
             if k != "comment" {
                 return Err(if crate::lang::is_en() { format!("Only the `comment` key can be used in JPEG (got '{k}')") } else { format!("JPEG で使えるキーは `comment` だけです（「{k}」）") });
             }
-            if v.len() > 65533 {
+            if v.len() > 65533 && !originals.iter().any(|(t, _)| t == v) {
                 return Err(crate::lang::tr("コメントが長すぎます（65533 バイトまで）", "Comment is too long (up to 65533 bytes)").into());
             }
+            // 変えていないコメントは元のバイトのまま（Shift_JIS のコメントを U+FFFD や UTF-8 に変えない）
+            let bytes = originals.iter().find(|(t, _)| t == v).map_or(v.as_bytes(), |(_, d)| *d);
             out.extend_from_slice(&[0xFF, 0xFE]);
-            out.extend_from_slice(&((v.len() + 2) as u16).to_be_bytes());
-            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(&((bytes.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(bytes);
         }
         Ok(())
     };
@@ -326,8 +328,8 @@ mod tests {
 
     #[test]
     fn crc_matches_the_known_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b"IEND"), 0xAE42_6082); // どの PNG の末尾にもある CRC
+        assert_eq!(super::super::deflate::crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(super::super::deflate::crc32(b"IEND"), 0xAE42_6082); // どの PNG の末尾にもある CRC
     }
 
     #[test]
@@ -400,6 +402,17 @@ mod tests {
         assert!(out.ends_with(&[0xFF, 0xDA, 0, 3, 0, 0xAA, 0xBB, 0xFF, 0xD9]));
         let (_, t2) = read(&out).unwrap();
         assert!(t2.contains("comment=new one\n") && t2.contains("comment=日本語\n") && !t2.contains("old"));
+    }
+
+    #[test]
+    fn a_shift_jis_comment_reads_as_text_and_is_kept_byte_for_byte() {
+        let sjis = [0x93, 0xFA, 0x96, 0x7B]; // 「日本」
+        let src = jpeg(&[(0xFE, &sjis)]);
+        let (_, text) = read(&src).unwrap();
+        assert!(text.contains("comment=日本\n"), "{text}");
+        let out = write(&src, &text).unwrap();
+        assert!(out.windows(4).any(|w| w == sjis));
+        assert!(!out.windows(3).any(|w| w == "日".as_bytes()));
     }
 
     #[test]

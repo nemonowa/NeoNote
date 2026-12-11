@@ -26,6 +26,56 @@ pub fn sniff(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// 先頭のバイト列（ヘッダー）だけから、画像の幅と高さを読む（全体をデコードしない）。
+/// PNG・GIF・BMP・JPEG。JPEG は SOF の印までを見るので、先頭の数百 KB を渡す。
+pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |i: usize| b.get(i..i + 2).map(|x| u16::from_be_bytes([x[0], x[1]]) as u32);
+    let be32 = |i: usize| b.get(i..i + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+    let le16 = |i: usize| b.get(i..i + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u32);
+    let le32 = |i: usize| b.get(i..i + 4).map(|x| i32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    let ok = |w: u32, h: u32| (w > 0 && h > 0).then_some((w, h));
+    match sniff(b)? {
+        "png" if b.get(12..16) == Some(&b"IHDR"[..]) => ok(be32(16)?, be32(20)?),
+        "png" => None,
+        "gif" => ok(le16(6)?, le16(8)?),
+        "bmp" => {
+            // BITMAPCOREHEADER（12 バイト）は 16 ビット、それ以外は 32 ビット（高さは負なら上から下）
+            if le32(14)? == 12 {
+                ok(le16(18)?, le16(20)?)
+            } else {
+                ok(le32(18)?.unsigned_abs(), le32(22)?.unsigned_abs())
+            }
+        }
+        _ => {
+            // JPEG: 印（FF xx）と長さを辿り、SOF0〜SOF15（DHT・JPG・DAC を除く）で高さと幅を読む
+            let mut i = 2;
+            while i + 4 <= b.len() {
+                if b[i] != 0xFF {
+                    return None;
+                }
+                let m = b[i + 1];
+                if m == 0xFF {
+                    i += 1; // 埋め草
+                    continue;
+                }
+                if (0xD0..=0xD9).contains(&m) || m == 0x01 {
+                    i += 2; // 長さを持たない印
+                    continue;
+                }
+                let len = be16(i + 2)? as usize;
+                if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+                    return ok(be16(i + 7)?, be16(i + 5)?);
+                }
+                if len < 2 {
+                    return None;
+                }
+                i += 2 + len;
+            }
+            None
+        }
+    }
+}
+
 /// 幅が `max_w` を超えるときだけ、縦横比を保って縮める。
 pub fn fit(w: i32, h: i32, max_w: i32) -> (i32, i32) {
     if w <= 0 || h <= 0 || max_w <= 0 || w <= max_w {
@@ -92,6 +142,24 @@ pub fn page_html(path: &Path, size: Option<(i32, i32)>, max_w: i32, bg: &str, fg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimensions_come_from_the_header() {
+        let png = crate::neo::imgdecode::to_png(&[0u8; 3 * 2 * 4], 3, 2);
+        assert_eq!(dimensions(&png), Some((3, 2)));
+        assert_eq!(dimensions(b"GIF89a\x05\x00\x07\x00rest"), Some((5, 7)));
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(14, 0);
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&9i32.to_le_bytes());
+        bmp.extend_from_slice(&(-4i32).to_le_bytes());
+        assert_eq!(dimensions(&bmp), Some((9, 4)));
+        // JPEG: SOI、APP0（長さ 4）、SOF0（高さ 6・幅 8）
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, 0, 6, 0, 8, 1, 1, 0x11, 0];
+        assert_eq!(dimensions(&jpg), Some((8, 6)));
+        assert_eq!(dimensions(&jpg[..10]), None);
+        assert_eq!(dimensions(b"not an image"), None);
+    }
 
     #[test]
     fn image_paths_follow_the_extension() {

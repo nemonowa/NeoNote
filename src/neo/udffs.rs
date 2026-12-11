@@ -357,12 +357,16 @@ impl<R: Read + Seek> Udf<R> {
         let node = self.read_node(dir.0, dir.1)?;
         for (name, is_dir, icb) in self.read_dir(&node)? {
             if out.len() >= MAX_ENTRIES {
-                return Ok(());
+                return Err(if crate::lang::is_en() { format!("Too many entries (up to {MAX_ENTRIES})") } else { format!("項目が多すぎます（{MAX_ENTRIES} 件まで）") });
             }
             let path = format!("{prefix}{name}{}", if is_dir { "/" } else { "" });
             if is_dir {
                 out.push(Entry { path: path.clone(), is_dir: true, size: 0, packed: None });
-                let _ = self.walk(icb, &path, depth + 1, seen, out, visit);
+                if let Err(e) = self.walk(icb, &path, depth + 1, seen, out, visit) {
+                    if out.len() >= MAX_ENTRIES {
+                        return Err(e);
+                    }
+                }
             } else {
                 // 大きさはファイル項目にあるので、1 つずつ読む（読めない物は 0 として一覧には出す）
                 let child = self.read_node(icb.0, icb.1).ok();

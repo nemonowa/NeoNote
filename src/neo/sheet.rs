@@ -124,14 +124,24 @@ pub fn parse(text: &str, delim: char, limit: usize) -> Table {
     let mut was_quoted = false; // このセルは引用符で始まった（空でも「空のセル」として数える）
     let mut chars = text.chars().peekable();
     let mut truncated = false;
+    // 表に出すのは MAX_COLS 列・1 セル MAX_CELL_CHARS 字までなので、それより先は持たない（改行の無い巨大な 1 行で、
+    // 何百万ものセルや丸ごとの写しを作らない）。1 つ多く持つのは、切ったことが分かるように
+    let mut cell_chars = 0usize;
+    fn push(cell: &mut String, n: &mut usize, c: char) {
+        if *n <= MAX_CELL_CHARS {
+            cell.push(c);
+        }
+        *n += 1;
+    }
 
     // 行を閉じる。全体が空の行は捨てる
-    fn end_row(rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, cell: &mut String, was_quoted: &mut bool) {
+    fn end_row(rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, cell: &mut String, was_quoted: &mut bool, n: &mut usize) {
         if !row.is_empty() || !cell.is_empty() || *was_quoted {
             row.push(std::mem::take(cell));
             rows.push(std::mem::take(row));
         }
         *was_quoted = false;
+        *n = 0;
     }
 
     while let Some(c) = chars.next() {
@@ -139,12 +149,12 @@ pub fn parse(text: &str, delim: char, limit: usize) -> Table {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    cell.push('"');
+                    push(&mut cell, &mut cell_chars, '"');
                 } else {
                     quoted = false;
                 }
             } else {
-                cell.push(c);
+                push(&mut cell, &mut cell_chars, c);
             }
             continue;
         }
@@ -154,17 +164,22 @@ pub fn parse(text: &str, delim: char, limit: usize) -> Table {
                 was_quoted = true;
             }
             c if c == delim => {
-                row.push(std::mem::take(&mut cell));
+                if row.len() <= MAX_COLS {
+                    row.push(std::mem::take(&mut cell));
+                } else {
+                    cell.clear();
+                }
                 was_quoted = false;
+                cell_chars = 0;
             }
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                end_row(&mut rows, &mut row, &mut cell, &mut was_quoted);
+                end_row(&mut rows, &mut row, &mut cell, &mut was_quoted, &mut cell_chars);
             }
-            '\n' => end_row(&mut rows, &mut row, &mut cell, &mut was_quoted),
-            c => cell.push(c),
+            '\n' => end_row(&mut rows, &mut row, &mut cell, &mut was_quoted, &mut cell_chars),
+            c => push(&mut cell, &mut cell_chars, c),
         }
         if rows.len() >= limit {
             // 次の行が実際にあるかを確かめる（最後の改行だけなら切れていない）
@@ -173,7 +188,7 @@ pub fn parse(text: &str, delim: char, limit: usize) -> Table {
         }
     }
     if rows.len() < limit {
-        end_row(&mut rows, &mut row, &mut cell, &mut was_quoted);
+        end_row(&mut rows, &mut row, &mut cell, &mut was_quoted, &mut cell_chars);
     }
     Table { rows, truncated }
 }
@@ -321,6 +336,18 @@ mod tests {
         let h = to_html(&wide, ',', "#000", "#fff", "#888");
         assert!(h.contains("列より右は表示していません"));
         assert_eq!(h.matches("<th>").count(), MAX_COLS);
+    }
+
+    #[test]
+    fn huge_rows_keep_only_what_the_table_shows() {
+        let wide = "1,".repeat(1_000_000);
+        let t = parse(&wide, ',', MAX_ROWS);
+        assert_eq!(t.rows[0].len(), MAX_COLS + 2); // 区切りで MAX_COLS + 1 まで、行の終わりで 1 つ
+        let long = format!("{},b", "x".repeat(1_000_000));
+        let t = parse(&long, ',', MAX_ROWS);
+        assert_eq!(t.rows[0][0].len(), MAX_CELL_CHARS + 1);
+        assert_eq!(t.rows[0][1], "b");
+        assert!(to_html(&long, ',', "#000", "#fff", "#888").contains('…'));
     }
 
     #[test]

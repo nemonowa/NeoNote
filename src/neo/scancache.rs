@@ -160,6 +160,14 @@ pub fn refresh_dirs<L: Listing + ?Sized>(root: &Path, old: &L, old_ids: &[(Strin
         }
         true
     });
+    // 同じ名前で作り直したフォルダを見分けるため、前のフォルダの ID を引けるようにする
+    let id_of: HashMap<&str, u64> = old_ids.iter().map(|(p, id)| (p.as_str(), *id)).collect();
+    let same_dir = |rel: &str, now: u64| -> bool {
+        match id_of.get(rel) {
+            Some(&before) if before != 0 && now != 0 => before == now,
+            _ => true, // ID が分からなければ、同じフォルダとみなす（今までどおり）
+        }
+    };
     for d in dirs {
         let mut items = Vec::new();
         if fastscan::list_one(&root.join(d), &mut items).is_err() {
@@ -168,9 +176,11 @@ pub fn refresh_dirs<L: Listing + ?Sized>(root: &Path, old: &L, old_ids: &[(Strin
         let now: HashMap<&str, &fastscan::Item> = items.iter().map(|i| (i.name.as_str(), i)).collect();
         let before = old_kids.get(d.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let had: HashMap<&str, bool> = before.iter().map(|(n, dir)| (n.as_str(), *dir)).collect();
+        // 名前も種類も同じだが、ID の違うフォルダ（消して作り直した）は、消えた＋足したとして扱う
+        let replaced: HashSet<&str> = items.iter().filter(|it| it.dir && had.get(it.name.as_str()) == Some(&true) && !same_dir(&format!("{d}{}/", it.name), it.id)).map(|it| it.name.as_str()).collect();
         for (name, was_dir) in before {
             match now.get(name.as_str()) {
-                Some(it) if it.dir == *was_dir => {
+                Some(it) if it.dir == *was_dir && !replaced.contains(name.as_str()) => {
                     if !it.dir {
                         update.insert(format!("{d}{name}"), (it.size, on_disk.then_some(it.alloc)));
                     }
@@ -187,7 +197,7 @@ pub fn refresh_dirs<L: Listing + ?Sized>(root: &Path, old: &L, old_ids: &[(Strin
             }
         }
         for it in &items {
-            if had.get(it.name.as_str()) == Some(&it.dir) {
+            if had.get(it.name.as_str()) == Some(&it.dir) && !replaced.contains(it.name.as_str()) {
                 continue;
             }
             if it.dir {
@@ -416,6 +426,31 @@ mod tests {
         assert!(!f.exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_recreated_with_the_same_name_loses_its_old_contents() {
+        let root = tmp("recreate");
+        let w = |p: &str| {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        };
+        w("a/d/old.txt");
+        // 消す前の ID が使い回されないよう、別のフォルダを残しておく
+        w("a/keep/k.txt");
+        let before = archive::scan_dir(&root, false).unwrap();
+        std::fs::rename(root.join("a/d"), root.join("moved")).unwrap();
+        w("a/d/new.txt");
+        let after = archive::scan_dir(&root, false).unwrap();
+        let r = refresh_dirs(&root, &List::from_vec(before.entries.clone()), &before.dir_ids, &["a/".to_string()], false);
+        let got = paths(&r.entries);
+        assert!(!got.iter().any(|p| p.0.ends_with("old.txt")), "{got:?}");
+        assert!(got.iter().any(|p| p.0.ends_with("new.txt")), "{got:?}");
+        let want: Vec<_> = paths(&after.entries).into_iter().filter(|p| !p.0.starts_with("moved")).collect();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

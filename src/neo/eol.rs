@@ -48,6 +48,13 @@ pub fn convert(text: &str, to: Eol) -> String {
     if to == Eol::Crlf { lf.replace('\n', "\r\n") } else { lf }
 }
 
+/// 保存のときに、LF で持っている本文の改行を CRLF にする（`\n` の前に `\r` を足すだけ）。
+/// 読み込みで CRLF を LF にした本文には、元の `\r\r\n` が `\r\n` として残っているので、
+/// `convert` のように先に `\r\n` を `\n` に戻すと、保存のたびに `\r` が 1 つずつ消える。
+pub fn lf_to_crlf(text: &str) -> String {
+    text.replace('\n', "\r\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +68,14 @@ mod tests {
         assert_eq!(detect("abc", Eol::Crlf), Eol::Crlf);
         assert_eq!(detect("", Eol::Lf), Eol::Lf);
         assert_eq!(detect("a\rb", Eol::Lf), Eol::Lf); // 単独の CR は改行ではない
+    }
+
+    #[test]
+    fn a_stray_cr_before_crlf_survives_load_and_save() {
+        let file = "a\r\r\nb\r\n";
+        let loaded = convert(file, Eol::Lf); // 読み込み（CRLF だけの文書は LF で持つ）
+        assert_eq!(loaded, "a\r\nb\n");
+        assert_eq!(lf_to_crlf(&loaded), file); // 保存で元に戻る
     }
 
     #[test]

@@ -10,6 +10,21 @@ pub fn push(list: &mut Vec<PathBuf>, p: PathBuf) {
     list.truncate(MAX);
 }
 
+/// ほかのウィンドウが設定ファイルに書いた一覧と混ぜる。自分の一覧の順を先に、相手にだけある物を後ろに足し、`max` 件で切る。
+/// （それぞれのウィンドウが起動時に読んだ一覧だけで書くと、後から書いたウィンドウが相手の履歴を消してしまう）
+pub fn merge(mine: &[PathBuf], disk: &[PathBuf], max: usize) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in mine.iter().chain(disk) {
+        if out.len() >= max {
+            break;
+        }
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// FLTK のメニューで特別扱いされる文字（`/` 階層、`&` ショートカット、`@` 記号）を無害にする。
 fn clean(s: &str) -> String {
     s.chars().map(|c| if matches!(c, '/' | '\\' | '&' | '@') { '_' } else { c }).collect()
@@ -28,6 +43,13 @@ pub fn label(index: usize, p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_keeps_mine_first_and_adds_the_others() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(merge(&[p("/a"), p("/b")], &[p("/c"), p("/a"), p("/d")], 4), vec![p("/a"), p("/b"), p("/c"), p("/d")]);
+        assert_eq!(merge(&[p("/a")], &[p("/b"), p("/c")], 2), vec![p("/a"), p("/b")]);
+    }
 
     #[test]
     fn newest_first_deduped_and_capped() {

@@ -365,15 +365,25 @@ impl NbtTree {
             return None;
         }
         let at = self.selected_path().and_then(|p| hits.iter().position(|h| *h == p));
-        let i = match (at, forward) {
+        let mut i = match (at, forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
             (None, true) => 0,
             (None, false) => n - 1,
         };
-        let want = hits[i].clone();
+        // 絞った木は MAX_ITEMS 項目で切るので、木に出ていない一致は飛ばして、出ている次の一致へ進む
+        // （以前は出ていない一致に当たると「見つかりません」になり、そこから先へ進めなかった）
+        let shown: std::collections::HashMap<Vec<Seg>, TreeItem> = self.items.borrow().iter().map(|(it, p)| (p.clone(), it.clone())).collect();
+        let mut found = None;
+        for _ in 0..n {
+            if let Some(it) = shown.get(&hits[i]) {
+                found = Some(it.clone());
+                break;
+            }
+            i = if forward { (i + 1) % n } else { (i + n - 1) % n };
+        }
         drop(hits);
-        let it = self.items.borrow().iter().find(|(_, p)| *p == want).map(|(it, _)| it.clone())?;
+        let it = found?;
         let mut tree = self.tree.clone();
         let _ = tree.select_only(&it, false);
         tree.show_item_middle(&it);

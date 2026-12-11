@@ -37,6 +37,10 @@ const TITLE: &str = "NeoNote";
 const TAG: &str = "NeoNote";
 /// これを超える文書では、入力のたびの文字数更新を省く（保存・読込時に更新）。
 const LIVE_COUNT_LIMIT: i32 = 8 * 1024 * 1024;
+/// 検索欄の入力をまとめる待ち時間（秒）。
+const FIND_DELAY_SECS: f64 = 0.1;
+/// 続けて変わる設定を書くまで待つ秒数。
+const PERSIST_DELAY_SECS: f64 = 0.5;
 /// これより大きい文書は折り返さない（折り返しの計算は文書全体に掛かり、100 MB で数秒固まる）。
 const WRAP_LIMIT: i32 = 8 * 1024 * 1024;
 /// 同梱フォント（NeoFont）を読み込めなかったときの代わりのフォント。
@@ -94,8 +98,9 @@ fn title_path(path: &Path, exe_dir: Option<&Path>) -> String {
 }
 
 pub fn window_title(path: Option<&Path>, pos: Option<(usize, usize)>, chars: usize, encoding: &str, eol: &str, dirty: bool) -> String {
-    let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_deref().and_then(Path::parent);
+    // カーソルが動くたびに呼ばれるので、実行ファイルの場所は 1 度だけ調べる
+    static EXE_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let exe_dir = EXE_DIR.get_or_init(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))).as_deref();
     let file = path.map(|p| title_path(p, exe_dir)).unwrap_or_else(|| crate::lang::tr("未保存のファイル", "Unsaved File").into());
     let mark = if dirty { "*" } else { "" };
     let at = pos.map(|(l, c)| format!(" | Ln {l}, Col {c}")).unwrap_or_default();
@@ -135,7 +140,7 @@ fn build_loaded(list: std::sync::Arc<archive::List>) -> ArchiveLoaded {
 
 /// フォルダを開く（読込のスレッドで）。大きなフォルダは保存しておいた一覧をまず出し、そのあと最新にして差し替える。
 /// 最新にするのは、変更ジャーナル（Windows・NTFS）が使えれば変わったフォルダだけ、使えなければ全体を読み直して。
-fn load_folder(tx: app::Sender<Msg>, id: u64, path: &Path) {
+fn load_folder(tx: app::Sender<Msg>, id: u64, path: &Path, ctl: &archive::ScanCtl) {
     use crate::neo::scancache;
     let cached = scancache::load(path);
     let journal_before = scancache::journal(path); // 走査の前に控える（走査中の変更は次の回に拾う）
@@ -164,7 +169,7 @@ fn load_folder(tx: app::Sender<Msg>, id: u64, path: &Path) {
     });
     let fresh = match delta {
         Some(d) => Ok(d),
-        None => archive::scan_path(path).map(|s| (s, journal_before)),
+        None => archive::scan_path(path, ctl).map(|s| (s, journal_before)),
     };
     let phase = if old.is_some() { ArchivePhase::Refreshed } else { ArchivePhase::Final };
     match fresh {
@@ -189,6 +194,8 @@ enum Msg {
     Loaded(u64, PathBuf, Result<(document::Loaded, Eol), String>),
     /// 大きな文書の残りを、少しずつ足す（文書の id）。
     AppendTail(u64),
+    /// 予約しておいた設定の書き込み（`persist_soon`）。
+    Persist,
     /// 新しい版の確認の結果（最新のリリース、または失敗の理由）。
     UpdateChecked(bool, Result<crate::neo::update::Latest, String>),
     /// 新しい版を落として入れ替え終えた（起動し直す exe）か、失敗の理由。
@@ -246,6 +253,21 @@ struct AudioData {
 
 /// 音声の情報を読むときの、ファイルの大きさの上限（これを超えるファイルは、情報とタグを出さない）。
 const AUDIO_INFO_MAX: u64 = 256 * 1024 * 1024;
+/// 画像・マップを丸ごと読んで縮める時の上限。
+const IMAGE_READ_MAX: u64 = 256 * 1024 * 1024;
+/// リージョン（.mca）を丸ごと読む時の上限。
+const REGION_READ_MAX: u64 = 1024 * 1024 * 1024;
+
+/// 編集領域からスタイルバッファを外す（fltk-rs には外す関数が無いので、cfltk の関数に NULL を渡す）。
+fn detach_styles(ed: &TextEditor) {
+    extern "C" {
+        fn Fl_Text_Editor_set_highlight_data(w: *mut std::ffi::c_void, sbuff: *mut std::ffi::c_void, color: *mut u32, font: *mut i32, fontsz: *mut i32, attr: *mut u32, bgcolor: *mut u32, sz: i32);
+    }
+    let (mut c, mut f, mut z, mut a, mut b) = ([0u32], [0i32], [14i32], [0u32], [0u32]);
+    unsafe {
+        Fl_Text_Editor_set_highlight_data(ed.as_widget_ptr() as _, std::ptr::null_mut(), c.as_mut_ptr(), f.as_mut_ptr(), z.as_mut_ptr(), a.as_mut_ptr(), b.as_mut_ptr(), 1);
+    }
+}
 
 /// 文書ごとの状態。
 struct State {
@@ -284,6 +306,8 @@ struct State {
     region_list: bool,
     /// リージョンのチャンクを編集している（リージョンファイル, チャンクの番号）。保存するとそのチャンクだけ書き換える。
     chunk_of: Option<(PathBuf, usize)>,
+    /// 本文を読んでいない（音声・動画・フォントの Preview）。保存・自動保存すると元のファイルを空にするので止める。
+    unread: bool,
 }
 
 impl Default for State {
@@ -309,6 +333,7 @@ impl Default for State {
             nbt: None,
             region_list: false,
             chunk_of: None,
+            unread: false,
         }
     }
 }
@@ -317,6 +342,10 @@ impl Default for State {
 struct Doc {
     id: u64,
     buf: TextBuffer,
+    /// 本文が変わった回数（変わっていなければ、数え直しを省く）。
+    edits: Cell<u64>,
+    /// フォルダの走査の数と中止の合図（走査中にタブを閉じたら止める）。
+    scan: RefCell<Option<std::sync::Arc<archive::ScanCtl>>>,
     /// Search のハイライト用スタイルバッファ。最初に Search したとき（以降は切替のとき）に作る。
     sbuf: RefCell<Option<TextBuffer>>,
     st: RefCell<State>,
@@ -332,8 +361,10 @@ struct Doc {
     preview_as: Cell<Option<viewmode::Kind>>,
     /// 形式を自動で決める（拡張子、無ければ中身から）。表示のメニューで形式を選ぶと外れる。
     format_auto: Cell<bool>,
+    /// 読み直しが終わったら Preview にする（HEX から「Markdown として表示」などを選んだとき。読み込みは裏で進むため）。
+    preview_after_load: Cell<bool>,
     /// 前回の未保存の変更（読み込みが終わったら本文に戻す）。
-    pending_restore: RefCell<Option<String>>,
+    pending_restore: RefCell<Option<(String, Option<unsaved::Format>)>>,
     /// 大きな文書の、まだ足していない残り（本文, 次に足す位置）。足し終えるまで loading のまま。
     tail: RefCell<Option<(String, usize)>>,
     /// pdf の Preview 用に取り出した文字（ページごと）。None は未取得か取得中。
@@ -425,6 +456,10 @@ struct Ui {
     /// 編集領域・行番号・ハイライトで使っているフォント。
     font: Cell<Font>,
     count_pending: Cell<bool>,
+    /// 検索欄の入力を待っている（打つたびに全文を探さないよう、少し待ってまとめる）。
+    find_pending: Cell<bool>,
+    /// 設定を少し後に書く予約が入っているか（Ctrl+ホイールの文字サイズのように続けて変わるとき、まとめて 1 回書く）。
+    persist_pending: Cell<bool>,
     dnd_dropped: Cell<bool>,
     /// 最近開いたファイル（config.txt に保存する）。
     recent: RefCell<Vec<PathBuf>>,
@@ -472,6 +507,8 @@ struct Ui {
     map_pref: Cell<sidepanel::MapMode>,
     /// 最後に書いた控えの中身の指紋（同じなら書き直さない）。
     unsaved_sig: Cell<u64>,
+    /// 前に控えた本文のファイル（文書 → (その時の edits, 本文の名前)）。
+    unsaved_files: RefCell<std::collections::HashMap<u64, (u64, String)>>,
     /// 編集の後、少し待って控えを書く予約がある（落ちた時に失う分を減らす）
     unsaved_soon: Cell<bool>,
     /// 閉じたファイルのカーソル位置の記憶（neo/viewstate.rs）。同じファイルを開き直したとき、変わっていなければ戻す。
@@ -489,6 +526,8 @@ struct Ui {
     alt_armed: Cell<bool>,
     /// 右端の欄の情報を最後に作ったときの (文書の id, 文字数, 未保存, 選択の長さ)。変わらなければ作り直さない。
     side_key: Cell<(u64, i32, bool, i32)>,
+    /// 縮小表示の見えている範囲を最後に数えた時の (文書, 編集の回数, 上端の位置, 下端の位置)。
+    side_view_key: Cell<(u64, u64, i32, i32)>,
     /// ツールバーの行番号の固定ボタン（`#`）。
     pin: Button,
     /// 配色の切り替えで色を直すための、ツールバー。
@@ -536,17 +575,23 @@ fn shown_image(p: &Path) -> PathBuf {
         return p.to_path_buf();
     }
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let Some(r) = std::fs::read(p).ok().and_then(|b| crate::neo::imgdecode::decode(&b, &ext)) else { return p.to_path_buf() };
-    let dir = platform::cache_dir("preview");
+    // 名前（パス・大きさ・更新日時から）を先に決め、もう直してあればデコードしない
     let name = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         p.hash(&mut h);
-        std::fs::metadata(p).and_then(|m| m.modified()).ok().hash(&mut h);
+        let m = std::fs::metadata(p).ok();
+        m.as_ref().map(|m| m.len()).hash(&mut h);
+        m.and_then(|m| m.modified().ok()).hash(&mut h);
         format!("{:016x}.png", h.finish())
     };
-    let out = dir.join(name);
-    if !out.is_file() && std::fs::write(&out, crate::neo::imgdecode::to_png(&r.data, r.w, r.h)).is_err() {
+    let out = platform::cache_dir("preview").join(name);
+    if out.is_file() {
+        return out;
+    }
+    let Some(r) = document::read_capped(p, IMAGE_READ_MAX).ok().and_then(|b| crate::neo::imgdecode::decode(&b, &ext)) else { return p.to_path_buf() };
+    // 一時ファイルに書いてから名前を付ける（書きかけのファイルを、次に直した物として使わないように）
+    if document::write_atomic(&out, &crate::neo::imgdecode::to_png(&r.data, r.w, r.h)).is_err() {
         return p.to_path_buf();
     }
     out
@@ -554,7 +599,7 @@ fn shown_image(p: &Path) -> PathBuf {
 
 /// 新しい版の exe を落とし、いまの exe と入れ替える（Windows。裏のスレッドで呼ぶ）。入れ替えた exe の道筋を返す。
 /// 動いている exe は消せないが名前は変えられるので、いまの物を `.exe.old` にずらしてから置く（`.old` は次の起動で消す）。
-fn install_update(url: &str) -> Result<PathBuf, String> {
+fn install_update(url: &str, sha256: [u8; 32]) -> Result<PathBuf, String> {
     use crate::neo::update;
     use std::io::Read;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -563,7 +608,9 @@ fn install_update(url: &str) -> Result<PathBuf, String> {
     // 落とした物が exe か（途中で切れた・別の物を受け取った時は入れ替えない）
     let mut head = [0u8; 2];
     let is_exe = std::fs::metadata(&new).is_ok_and(|m| m.len() > 1 << 20) && std::fs::File::open(&new).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"MZ";
-    if !is_exe {
+    // GitHub が出す SHA-256 と照らす（途中で差し替えられた物・壊れた物を入れない）
+    let matches = is_exe && std::fs::read(&new).is_ok_and(|b| update::sha256(&b) == sha256);
+    if !matches {
         let _ = std::fs::remove_file(&new);
         return Err(crate::lang::tr("落としたファイルが正しくありません", "The downloaded file is not valid").to_string());
     }
@@ -580,8 +627,19 @@ fn install_update(url: &str) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// 画像の幅と高さ。まずヘッダーだけを読み、読めない時だけ FLTK で全体を読む（右パネルを出すたびに全体をデコードしない）。
 fn image_size(p: &Path) -> Option<(i32, i32)> {
     use fltk::image::SharedImage;
+    use std::io::Read;
+    let mut head = Vec::new();
+    if std::fs::File::open(p).and_then(|f| f.take(512 * 1024).read_to_end(&mut head)).is_ok() {
+        if let Some((w, h)) = imagefile::dimensions(&head) {
+            return Some((w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32));
+        }
+    }
+    if std::fs::metadata(p).map_or(true, |m| m.len() > imagefile::MAX_BYTES) {
+        return None;
+    }
     let img = SharedImage::load(p).ok()?;
     Some((img.w(), img.h()))
 }
@@ -596,8 +654,8 @@ fn apply_theme_config(cfg: &config::Config) {
     }
 }
 
-/// 右端の欄に出す、画像・音声の情報（その種類のファイルのときだけ）。
-fn file_meta_rows(p: &Path) -> Vec<(String, String)> {
+/// 右端の欄に出す、画像・音声の情報（その種類のファイルのときだけ）。音声の情報は、裏で読んだもの（`audio`）を使う。
+fn file_meta_rows(p: &Path, audio: Option<&audiometa::Info>) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     if imagefile::is_image_path(p) {
         if let Some((w, h)) = image_size(p) {
@@ -607,10 +665,8 @@ fn file_meta_rows(p: &Path) -> Vec<(String, String)> {
         if let Ok(link) = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| crate::neo::lnkfile::parse(&b)) {
             rows.extend(crate::neo::lnkfile::info_rows(&link).into_iter().map(|(k, v)| (k.to_string(), v)));
         }
-    } else if audiometa::supports(p) && std::fs::metadata(p).is_ok_and(|m| m.len() <= AUDIO_INFO_MAX) {
-        if let Ok(info) = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| audiometa::info(&b)) {
-            rows.extend(audiometa::info_rows(&info).into_iter().map(|(k, v)| (k.to_string(), v)));
-        }
+    } else if let Some(info) = audio.filter(|_| audiometa::supports(p)) {
+        rows.extend(audiometa::info_rows(info).into_iter().map(|(k, v)| (k.to_string(), v)));
     }
     rows
 }
@@ -739,6 +795,20 @@ fn arch_label(root: &Path) -> PathBuf {
     root.with_file_name(n)
 }
 
+/// 控えておいた未保存の本文をタブに入れる（未保存の印が付く）。文字として開いたタブには、控えた文字コード・BOM・改行も戻す
+/// （戻さないと、手で選んだ文字コードが自動判定に置き換わり、別の文字コードで保存される）。
+fn put_restored(d: &Doc, text: &str, fmt: Option<unsaved::Format>) {
+    d.buf.clone().set_text(text);
+    if let Some(f) = fmt {
+        let mut st = d.st.borrow_mut();
+        if !st.hex && st.nbt.is_none() && !st.region_list {
+            st.encoding = f.encoding;
+            st.bom = f.bom;
+            st.eol = if f.crlf { Eol::Crlf } else { Eol::Lf };
+        }
+    }
+}
+
 /// リージョンのチャンクの編集のタブ名（`r.0.0.mca [x,z]`）。
 fn chunk_label((region, index): &(PathBuf, usize)) -> PathBuf {
     let mut n = region.file_name().unwrap_or_default().to_os_string();
@@ -813,6 +883,9 @@ impl Ui {
             map_mode: Cell::new(self.map_pref.get()),
             preview_as: Cell::new(None),
             format_auto: Cell::new(true),
+            preview_after_load: Cell::new(false),
+            edits: Cell::new(0),
+            scan: RefCell::new(None),
             pending_restore: RefCell::new(None),
             tail: RefCell::new(None),
             pdf_text: RefCell::new(None),
@@ -845,6 +918,7 @@ impl Ui {
             return;
         }
         let Some(d) = self.find(id) else { return };
+        d.edits.set(d.edits.get().wrapping_add(1));
         // ハイライト用のスタイルバッファは、本文と同じ長さを保つ（編集分だけ「通常」を足し引きする）
         if let Some(sb) = d.sbuf.borrow().as_ref() {
             let mut sb = sb.clone();
@@ -882,7 +956,7 @@ impl Ui {
         let u = Rc::clone(self);
         app::add_timeout3(UNSAVED_SOON_SECS, move |_| {
             u.unsaved_soon.set(false);
-            u.backup_unsaved(false);
+            let _ = u.backup_unsaved(false);
         });
     }
 
@@ -903,8 +977,7 @@ impl Ui {
         self.apply_wrap_for(d.buf.length()); // 付け替える前に（大きい文書を折り返しありで付けると固まる）
         ed.set_buffer(d.buf.clone());
         if self.styled.get() {
-            let sb = self.ensure_sbuf(&d);
-            ed.set_highlight_data_ext(sb, Self::style_table(self.font.get(), self.size.get()));
+            self.attach_styles(&d, self.font.get(), self.size.get());
         }
         let pos = d.buf.utf8_align(d.cursor.get().clamp(0, d.buf.length()));
         ed.set_insert_position(pos);
@@ -951,7 +1024,7 @@ impl Ui {
             c.truncate(CLOSED_MAX);
         }
         self.remove_doc(id);
-        self.backup_unsaved(false); // 破棄したタブの控えを残さない
+        let _ = self.backup_unsaved(false); // 破棄したタブの控えを残さない
     }
 
     /// 直前に閉じたタブ（保存してあるファイル）を開き直す。消えたファイルは飛ばす。
@@ -982,6 +1055,9 @@ impl Ui {
             }
         };
         if let Some(d) = self.find(id) {
+            if let Some(c) = d.scan.borrow().as_ref() {
+                c.cancel.store(true, std::sync::atomic::Ordering::Relaxed); // 走査中なら止める（結果は捨てる）
+            }
             if d.st.borrow().path.is_some() && self.video.path() == d.st.borrow().path {
                 self.video.close();
             }
@@ -990,8 +1066,13 @@ impl Ui {
         }
         if n == 1 {
             // 最後のタブを閉じた: 次の起動で何も開き直さない（×で閉じたときだけ開き直す）
+            // 呼び出し側で破棄を確かめた（または別のウィンドウへ渡した）本文なので、未保存の控えに残さない
+            if let Some(d) = self.find(id) {
+                d.st.borrow_mut().dirty = false;
+            }
             self.persist_skip(Some(id));
             self.stop_all_audio();
+            extfs::cleanup_temp(); // quit() と同じく、イメージから取り出した一時ファイルを消す
             app::quit();
             return;
         }
@@ -1054,12 +1135,10 @@ impl Ui {
 
     /// 未保存のタブを順に確認する。1 つでもキャンセルされたら false（終了しない）。
     fn confirm_quit(&self) -> bool {
-        // 聞かない（未保存の変更は控えに書き、次の起動で戻す）
-        if self.session_owner && self.config_path.is_some() {
-            self.backup_unsaved(true);
-            return true;
-        }
-        let dirty: Vec<u64> = self.docs.borrow().iter().filter(|d| self.would_lose(d)).map(|d| d.id).collect();
+        // 控えに書けた文書は聞かない（次の起動で戻す）。控えられなかった文書（HEX・読込中・大きすぎる・数が多すぎる、
+        // 書き込みの失敗）だけを、ふつうに確かめる
+        let backed: Vec<u64> = if self.session_owner && self.config_path.is_some() { self.backup_unsaved(true).unwrap_or_default() } else { Vec::new() };
+        let dirty: Vec<u64> = self.docs.borrow().iter().filter(|d| !backed.contains(&d.id) && self.would_lose(d)).map(|d| d.id).collect();
         for id in dirty {
             self.activate(id);
             if !self.confirm_discard() {
@@ -1243,6 +1322,11 @@ impl Ui {
         if done {
             *d.tail.borrow_mut() = None;
             d.st.borrow_mut().loading = false;
+            // 足している途中に、未保存の本文（別の窓から移したタブなど）が届いていたら、ここで入れる
+            let pending = d.pending_restore.borrow_mut().take();
+            if let Some((t, fmt)) = pending {
+                put_restored(&d, &t, fmt);
+            }
             self.refresh_tabs();
             self.refresh_title_if_active(&d);
             if self.is_active(&d) {
@@ -1294,6 +1378,8 @@ impl Ui {
         let as_archive = forced.is_none() && archive::is_archive_path(&path);
         // 音声は本文を読まない（大きい・バイナリ）。Preview で情報とタグを別に読む。HEX で見たいときだけ読み直す
         let as_audio = forced.is_none() && !as_archive && matches!(viewmode::kind_of(Some(&path)), viewmode::Kind::Audio | viewmode::Kind::Video | viewmode::Kind::Font);
+        let ctl = std::sync::Arc::new(archive::ScanCtl::default());
+        *d.scan.borrow_mut() = as_archive.then(|| ctl.clone());
         thread::spawn(move || {
             if as_audio {
                 let result = std::fs::metadata(&path).map_err(|e| format!("{}\n{e}", path.display())).map(|_| document::Loaded {
@@ -1306,6 +1392,7 @@ impl Ui {
                     stamp: document::stamp(&path),
                     nbt: None,
                     region: false,
+                    unread: true,
                 });
                 tx.send(Msg::Loaded(id, path, with_eol(result)));
             } else if as_archive {
@@ -1313,12 +1400,13 @@ impl Ui {
                 let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if path.is_dir() {
                     let done = done.clone();
+                    let ctl = ctl.clone();
                     thread::spawn(move || {
                         use std::sync::atomic::Ordering;
                         let mut last = usize::MAX;
                         while !done.load(Ordering::Relaxed) {
                             thread::sleep(std::time::Duration::from_millis(250));
-                            let n = archive::SCAN_COUNT.load(Ordering::Relaxed);
+                            let n = ctl.count.load(Ordering::Relaxed);
                             if n != last && !done.load(Ordering::Relaxed) {
                                 last = n;
                                 tx.send(Msg::ScanProgress(id, n));
@@ -1328,7 +1416,7 @@ impl Ui {
                     });
                 }
                 if path.is_dir() {
-                    load_folder(tx, id, &path);
+                    load_folder(tx, id, &path, &ctl);
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     let listed = archive::list_path(&path);
@@ -1449,35 +1537,68 @@ impl Ui {
 
     /// 未保存のタブの本文を控えに書く（引数なしで起動したウィンドウだけ）。
     /// `force` でなければ、前回書いたときから変わっていないと書かない。
-    fn backup_unsaved(&self, force: bool) {
+    fn backup_unsaved(&self, force: bool) -> Option<Vec<u64>> {
         if !self.session_owner {
-            return;
+            return None;
         }
-        let Some(dir) = self.unsaved_dir() else { return };
-        let mut entries = Vec::new();
+        let dir = self.unsaved_dir()?;
+        // 前に控えてから本文が変わっていない文書は、本文をコピーせず、前の本文のファイルをそのまま使う（edits で見分ける）
+        #[allow(clippy::type_complexity)] // (文書, 控えた時の edits, 前の本文のファイル, 形式) をこの関数の中だけで使う
+        let mut docs: Vec<(Rc<Doc>, u64, Option<PathBuf>, Option<unsaved::Format>)> = Vec::new();
         for d in self.docs.borrow().iter() {
             let st = d.st.borrow();
             if !st.dirty || st.loading || st.hex || d.term.borrow().is_some() || d.update.borrow().is_some() || d.buf.length() as usize > unsaved::MAX_TEXT {
                 continue;
             }
-            entries.push(unsaved::Entry { path: st.path.clone(), text: d.buf.text() });
+            let format = (st.nbt.is_none() && !st.region_list).then_some(unsaved::Format { encoding: st.encoding, bom: st.bom, crlf: st.eol == Eol::Crlf });
+            docs.push((Rc::clone(d), d.edits.get(), st.path.clone(), format));
         }
+        let mut ids: Vec<u64> = docs.iter().map(|(d, ..)| d.id).collect();
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            entries.len().hash(&mut h);
-            for e in &entries {
-                e.path.hash(&mut h);
-                e.text.hash(&mut h);
+            docs.len().hash(&mut h);
+            for (d, edits, path, format) in &docs {
+                (d.id, edits, path).hash(&mut h);
+                format.map(|f| (f.encoding.label(), f.bom, f.crlf)).hash(&mut h);
             }
             h.finish()
         };
         if !force && sig == self.unsaved_sig.get() {
-            return;
+            ids.truncate(unsaved::MAX_ENTRIES);
+            return Some(ids);
         }
-        match unsaved::save(&dir, &entries) {
-            Ok(()) => self.unsaved_sig.set(sig),
-            Err(e) => log::warn(TAG, &format!("未保存の変更を控えられませんでした: {e}")),
+        let build = |reuse_old: bool| -> (Vec<unsaved::Entry>, Vec<Option<String>>) {
+            let files = self.unsaved_files.borrow();
+            docs.iter()
+                .map(|(d, edits, path, format)| {
+                    let old = files.get(&d.id).filter(|(e, _)| reuse_old && e == edits).map(|(_, stem)| stem.clone());
+                    let text = if old.is_some() { String::new() } else { d.buf.text() };
+                    (unsaved::Entry { path: path.clone(), text, format: *format }, old)
+                })
+                .unzip()
+        };
+        let (entries, reuse) = build(true);
+        let r = match unsaved::save_reusing(&dir, &entries, &reuse) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && reuse.iter().any(Option::is_some) => {
+                let (entries, _) = build(false); // 前の本文が消えていた: 全部書き直す
+                unsaved::save_reusing(&dir, &entries, &[])
+            }
+            r => r,
+        };
+        match r {
+            Ok(stems) => {
+                self.unsaved_sig.set(sig);
+                *self.unsaved_files.borrow_mut() = docs.iter().zip(&stems).map(|((d, edits, ..), stem)| (d.id, (*edits, stem.clone()))).collect();
+                ids.truncate(stems.len());
+                Some(ids)
+            }
+            Err(e) => {
+                log::warn(TAG, &format!("未保存の変更を控えられませんでした: {e}"));
+                self.unsaved_sig.set(0);
+                self.unsaved_files.borrow_mut().clear();
+                None
+            }
         }
     }
 
@@ -1485,7 +1606,7 @@ impl Ui {
     fn arm_unsaved(self: &Rc<Self>) {
         let u = Rc::clone(self);
         app::add_timeout3(UNSAVED_SECS, move |_| {
-            u.backup_unsaved(false);
+            let _ = u.backup_unsaved(false);
             u.arm_unsaved();
         });
     }
@@ -1493,7 +1614,7 @@ impl Ui {
     /// 本文つきのタブを置く（未保存の変更の復元と、別のウィンドウから移されたタブで共通）。変更ありの状態で入れる。
     /// 元のファイルがあれば、そのファイルのタブ（開いていればそれ。読込中なら読み込み後）に本文を入れ、無ければ名前の無いタブにする。
     /// 空の名前の無いタブ（変更も中身も無い）があれば、それを使う。戻り値はタブの id。
-    fn place_text_tab(self: &Rc<Self>, path: Option<&Path>, text: String) -> u64 {
+    fn place_text_tab(self: &Rc<Self>, path: Option<&Path>, text: String, fmt: Option<unsaved::Format>) -> u64 {
         let target = match path {
             Some(p) if p.exists() => Some(self.find_by_path(p).unwrap_or_else(|| {
                 let id = self.open_path(p.to_path_buf());
@@ -1503,9 +1624,9 @@ impl Ui {
         };
         if let Some(d) = target {
             if d.st.borrow().loading {
-                *d.pending_restore.borrow_mut() = Some(text);
+                *d.pending_restore.borrow_mut() = Some((text, fmt));
             } else {
-                d.buf.clone().set_text(&text);
+                put_restored(&d, &text, fmt);
             }
             return d.id;
         }
@@ -1519,7 +1640,7 @@ impl Ui {
             })
             .cloned();
         let d = blank.unwrap_or_else(|| self.new_doc());
-        d.buf.clone().set_text(&text); // 変更として入れる（未保存の印が付く）
+        put_restored(&d, &text, fmt); // 変更として入れる（未保存の印が付く）
         if let Some(p) = path {
             log::warn(TAG, &format!("unsaved: 元のファイルが無いため、名前の無いタブにしました: {}", log::file_name(&p.to_string_lossy())));
         }
@@ -1590,7 +1711,7 @@ impl Ui {
     /// 別のウィンドウから移されたタブを受け取る。変更ありなら本文ごと、無ければファイルから開く。
     fn adopt_tab(self: &Rc<Self>, tab: ipc::Tab) {
         let id = match (tab.dirty, tab.path) {
-            (true, path) => self.place_text_tab(path.as_deref(), tab.text),
+            (true, path) => self.place_text_tab(path.as_deref(), tab.text, None),
             (false, Some(p)) => match self.find_by_path(&p) {
                 Some(d) => d.id,
                 None => self.open_path(p),
@@ -1669,7 +1790,7 @@ impl Ui {
                 // 前面を取る権利は操作しているこちらにあるので、渡した相手の窓をこちらから前に出す
                 platform::bring_process_window_to_front(peer.pid);
                 self.remove_doc(id); // 確認なし（変更は相手へ渡した）。最後のタブなら、このウィンドウは閉じる
-                self.backup_unsaved(false);
+                let _ = self.backup_unsaved(false);
             }
             Err(e) => {
                 log::warn(TAG, &format!("tab move failed: {e}"));
@@ -1710,7 +1831,7 @@ impl Ui {
         let n = entries.len();
         let mut first = None;
         for e in entries {
-            let id = self.place_text_tab(e.path.as_deref(), e.text);
+            let id = self.place_text_tab(e.path.as_deref(), e.text, e.format);
             first.get_or_insert(id);
         }
         if n > 0 {
@@ -1782,6 +1903,7 @@ impl Ui {
                 st.nbt = loaded.nbt;
                 st.region_list = loaded.region;
                 st.chunk_of = None;
+                st.unread = loaded.unread;
                 st.auto = loaded.auto;
                 st.chars = if loaded.hex { hex::byte_count(&text) } else { document::char_count(&text) };
                 st.eol = eol;
@@ -1793,8 +1915,9 @@ impl Ui {
                     *d.tail.borrow_mut() = Some((text, head_end));
                     self.tx.send(Msg::AppendTail(d.id));
                 }
-                if let Some(t) = d.pending_restore.borrow_mut().take() {
-                    d.buf.clone().set_text(&t); // 前回の未保存の変更（未保存の印が付く）
+                let pending = d.pending_restore.borrow_mut().take();
+                if let Some((t, fmt)) = pending {
+                    put_restored(&d, &t, fmt); // 前回の未保存の変更（未保存の印が付く）
                 }
                 self.restore_view(&d, &path, loaded.hex);
                 self.remember_recent(path);
@@ -1811,6 +1934,9 @@ impl Ui {
                 if !loaded.hex && d.format_auto.get() && d.preview_as.get().is_none() && self.view_kind(&d) == viewmode::Kind::Markdown {
                     self.set_preview_for(&d, true);
                 }
+                if d.preview_after_load.replace(false) && !loaded.hex {
+                    self.set_preview_for(&d, true);
+                }
                 if loaded.truncated {
                     log::warn(TAG, "HEX: 上限を超えたため先頭だけ読みました（保存は無効）");
                     let mib = hex::MAX_BYTES / 1024 / 1024;
@@ -1823,6 +1949,13 @@ impl Ui {
                     let mut st = d.st.borrow_mut();
                     st.loading = false;
                     st.loading_path = None; // 現在のファイルとその内容はそのまま残す
+                }
+                d.preview_after_load.set(false);
+                // 読み込み後に入れるはずだった未保存の本文は、捨てずにこのタブへ入れる（変更ありの名前の無いタブとして残る）
+                // （読めていれば読んだ本文をこれで置き換えていたので、今の本文を置き換えても同じ）
+                let pending = d.pending_restore.borrow_mut().take();
+                if let Some((t, fmt)) = pending {
+                    put_restored(&d, &t, fmt);
                 }
                 // 開くために作った（まだ何も入っていない）タブは、失敗したら閉じる。最後の 1 つは残す。
                 if d.is_pristine() && self.docs.borrow().len() > 1 {
@@ -1858,7 +1991,7 @@ impl Ui {
         }
         match result {
             Ok(ArchiveLoaded { entries, map, tree }) => {
-                let skipped = if path.is_dir() { archive::SCAN_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+                let skipped = d.scan.borrow().as_ref().map_or(0, |c| c.skipped.load(std::sync::atomic::Ordering::Relaxed));
                 log::info(TAG, &format!("archive: {} ({} entries, {skipped} skipped, {} KiB)", log::file_name(&path.to_string_lossy()), entries.len(), entries.heap_bytes() / 1024));
                 self.set_text_quiet(&d, "");
                 let key = entries.id();
@@ -1981,9 +2114,11 @@ impl Ui {
         if st.hex || st.meta_of.is_some() || st.arch_of.is_some() || st.chunk_of.is_some() || text.len() > unsaved::MAX_TEXT {
             return true; // 書き出し方が違う文書・大きな文書は、比べずに確かめる
         }
-        let text = if st.eol == Eol::Crlf { eol::convert(&text, Eol::Crlf) } else { text };
+        let text = if st.eol == Eol::Crlf { eol::lf_to_crlf(&text) } else { text };
         let encoded = document::encode_for_save(&text, st.encoding, st.bom);
-        encoded.lossy_count > 0 || std::fs::read(path).map_or(true, |disk| disk != encoded.bytes)
+        encoded.lossy_count > 0
+            || std::fs::metadata(path).map_or(true, |m| m.len() != encoded.bytes.len() as u64) // 大きさが違えば読むまでもない
+            || std::fs::read(path).map_or(true, |disk| disk != encoded.bytes)
     }
 
     fn confirm_discard(&self) -> bool {
@@ -2011,7 +2146,7 @@ impl Ui {
         if audio {
             self.release_player_for(&img);
         }
-        let r = std::fs::read(&img).map_err(|e| format!("{}\n{e}", img.display())).and_then(|b| {
+        let r = document::read_capped(&img, document::MAX_TEXT_BYTES).and_then(|b| {
             let text = d.buf.text();
             if audio {
                 let patch = audiometa::write(&b, &text)?;
@@ -2087,7 +2222,7 @@ impl Ui {
         use crate::neo::mapart;
         let en = crate::lang::is_en();
         let Some(path) = self.doc().st.borrow().path.clone() else { return };
-        let Some((rgba, w, h)) = std::fs::read(&path).ok().and_then(|b| crate::ui::mapthumb::decode_full(&b)).map(|p| (p.rgba, p.w, p.h)) else {
+        let Some((rgba, w, h)) = document::read_capped(&path, IMAGE_READ_MAX).ok().and_then(|b| crate::ui::mapthumb::decode_full(&b)).map(|p| (p.rgba, p.w, p.h)) else {
             self.flash(crate::lang::tr("画像を読めませんでした", "Could not read the image"));
             return;
         };
@@ -2107,13 +2242,14 @@ impl Ui {
         };
         // 3. 番号
         let Some(first) = dialog::input_default(crate::lang::tr("最初の地図の番号（map_番号.dat。使っていない番号にする）", "First map number (map_N.dat; use an unused number)"), "0") else { return };
-        let Some(first) = first.trim().parse::<i32>().ok().filter(|n| *n >= 0) else {
-            self.flash(crate::lang::tr("番号は 0 以上の数で書いてください", "Write a number of 0 or more"));
+        let count = cols * rows;
+        // 最後の番号（first + count - 1）も i32 に収まること（あふれると負の番号や重なった番号のファイルを書く）
+        let Some(first) = first.trim().parse::<i32>().ok().filter(|n| *n >= 0 && n.checked_add(count as i32 - 1).is_some()) else {
+            self.flash(crate::lang::tr("番号は 0 以上の数で書いてください（大きすぎる番号は使えません）", "Write a number of 0 or more (too large a number cannot be used)"));
             return;
         };
         // 4. 保存先（ワールドの data フォルダ）
         let Some(dir) = self.choose_file(FileDialogType::BrowseDir) else { return };
-        let count = cols * rows;
         let names: Vec<PathBuf> = (0..count).map(|i| dir.join(format!("map_{}.dat", first + i as i32))).collect();
         let existing = names.iter().filter(|p| p.exists()).count();
         if existing > 0 {
@@ -2155,7 +2291,7 @@ impl Ui {
             self.activate(id);
             return;
         }
-        let r = std::fs::read(&img).map_err(|e| e.to_string()).and_then(|b| {
+        let r = document::read_capped(&img, document::MAX_TEXT_BYTES).and_then(|b| {
             if audiometa::supports(&img) {
                 audiometa::read(&b).map(|(_, t)| t)
             } else {
@@ -2326,8 +2462,7 @@ impl Ui {
         let Some(raw) = self.snbt_to_raw(d) else { return false };
         let compression = d.st.borrow().nbt.as_ref().map_or(nbt::Compression::Zlib, |f| f.compression);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as u32);
-        let r = std::fs::read(region_path)
-            .map_err(|e| e.to_string())
+        let r = document::read_capped(region_path, REGION_READ_MAX)
             .and_then(|b| region::replace_chunk(&b, index, compression, &raw, now))
             .and_then(|out| write_user(region_path, &out).map_err(|e| e.to_string()));
         match r {
@@ -2362,7 +2497,7 @@ impl Ui {
             self.activate(id);
             return true;
         }
-        let opened = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
+        let opened = document::read_capped(&path, REGION_READ_MAX).and_then(|b| {
             let e = region::list(&b)?.into_iter().find(|e| e.index() == index).ok_or(crate::lang::tr("チャンクがありません", "No such chunk"))?;
             let (c, raw) = region::read_chunk(&b, &e)?;
             nbt::open_raw(c, &raw)
@@ -2386,16 +2521,41 @@ impl Ui {
     }
 
     fn save(&self, as_new: bool) -> bool {
+        if !as_new {
+            return self.save_inner(false);
+        }
+        // 名前を付けて保存は、メタデータ・アーカイブ・チャンクとのつながりを外してから書く。キャンセルや失敗のときは
+        // 元に戻す（戻さないと、次の上書き保存が元の画像・zip・リージョンではなく、ふつうの文字として書いてしまう）
+        let d = self.doc();
+        let saved = {
+            let st = d.st.borrow();
+            (st.meta_of.clone(), st.arch_of.clone(), st.chunk_of.clone(), st.region_list)
+        };
+        let ok = self.save_inner(true);
+        if !ok {
+            let mut st = d.st.borrow_mut();
+            (st.meta_of, st.arch_of, st.chunk_of, st.region_list) = saved;
+        }
+        ok
+    }
+
+    fn save_inner(&self, as_new: bool) -> bool {
         let d = self.doc();
         if d.st.borrow().loading {
             return false;
         }
         {
-            // 音声の Preview は本文を持たない。空の本文で音声を上書きしないよう、保存を止める
+            // 音声・動画・フォントの Preview は本文を読んでいない。空の本文で元のファイルを上書きしないよう、保存を止める
+            // （Preview を切っても読み直していなければ同じ。HEX や文字で読み直せば unread は外れる）
             let st = d.st.borrow();
-            if d.preview.get() && !st.hex && viewmode::kind_of(st.path.as_deref()) == viewmode::Kind::Audio {
+            if st.unread && !st.hex {
+                let audio = viewmode::kind_of(st.path.as_deref()) == viewmode::Kind::Audio;
                 drop(st);
-                self.flash(crate::lang::tr("音声のプレビューは読み取り専用です（Edit Metadata (text) を使ってください）", "Audio preview is read-only (use Edit Metadata (text))"));
+                if audio {
+                    self.flash(crate::lang::tr("音声のプレビューは読み取り専用です（Edit Metadata (text) を使ってください）", "Audio preview is read-only (use Edit Metadata (text))"));
+                } else {
+                    self.flash(crate::lang::tr("このプレビューは本文を読んでいないため保存できません（HEX で開き直してください）", "This preview has not read the file's contents and cannot be saved (reopen it in HEX)"));
+                }
                 return false;
             }
         }
@@ -2458,7 +2618,7 @@ impl Ui {
             let st = d.st.borrow();
             (st.encoding, st.bom, st.eol)
         };
-        let text = if eol == Eol::Crlf { eol::convert(&d.buf.text(), Eol::Crlf) } else { d.buf.text() };
+        let text = if eol == Eol::Crlf { eol::lf_to_crlf(&d.buf.text()) } else { d.buf.text() };
         let mut encoded = document::encode_for_save(&text, enc, bom);
         let mut enc = enc;
         let mut bom = bom;
@@ -2747,8 +2907,8 @@ impl Ui {
                     let mut b = Vec::new();
                     f.take(entrypeek::HEAD_BYTES as u64).read_to_end(&mut b).ok().map(|_| b)
                 })
-            } else if clicked && archive::is_zip_path(&root) && std::fs::metadata(&root).is_ok_and(|m| m.len() <= 64 * 1024 * 1024) {
-                std::fs::read(&root).ok().and_then(|z| archive::read_entry(&z, &rel, 1 << 20).ok())
+            } else if clicked && archive::is_zip_path(&root) {
+                archive::read_entry_file(&root, &rel, 1 << 20).ok()
             } else if let Some(kind) = archive::image_kind(&root) {
                 // ディスクイメージは必要な所だけ読むので、乗せただけでも先頭を読む。画像は取り出して縮小を出す
                 if imagefile::is_image_path(Path::new(&rel)) && size <= 16 << 20 {
@@ -2811,7 +2971,7 @@ impl Ui {
                 let name = rel.rsplit('/').next().unwrap_or(rel);
                 let Some(new_name) = dialog::input_default(crate::lang::tr("新しい名前", "New name"), name) else { return };
                 let new_name = new_name.trim();
-                if new_name.is_empty() || new_name == name || new_name.contains(['/', '\\']) {
+                if new_name.is_empty() || new_name == name || new_name.contains(['/', '\\', '\0']) || new_name == "." || new_name == ".." {
                     return;
                 }
                 let parent = rel.rsplit_once('/').map(|(p, _)| format!("{p}/")).unwrap_or_default();
@@ -3388,7 +3548,7 @@ impl Ui {
         let tx = self.tx;
         let id = d.id;
         thread::spawn(move || {
-            let r = std::fs::read(&path).map_err(|e| format!("{}\n{e}", path.display())).and_then(|b| pdftext::extract(&b));
+            let r = document::read_capped(&path, pdftext::MAX_BYTES as u64).and_then(|b| pdftext::extract(&b));
             tx.send(Msg::PdfText(id, r));
             app::awake();
         });
@@ -3403,7 +3563,7 @@ impl Ui {
         let tx = self.tx;
         let id = d.id;
         thread::spawn(move || {
-            let r = std::fs::read(&path).map_err(|e| format!("{}\n{e}", path.display())).and_then(|b| book::read(&b, book::is_ods(&path)));
+            let r = document::read_capped(&path, book::MAX_BYTES as u64).and_then(|b| book::read(&b, book::is_ods(&path)));
             tx.send(Msg::Book(id, r));
             app::awake();
         });
@@ -3419,7 +3579,7 @@ impl Ui {
         let tx = self.tx;
         let id = d.id;
         thread::spawn(move || {
-            let r = std::fs::read(&path).map_err(|e| format!("{}\n{e}", path.display())).and_then(|b| doctext::read(&b, fmt));
+            let r = document::read_capped(&path, doctext::MAX_BYTES as u64).and_then(|b| doctext::read(&b, fmt));
             tx.send(Msg::DocText(id, r));
             app::awake();
         });
@@ -3560,7 +3720,7 @@ impl Ui {
         let (auto, empty) = (d.st.borrow().auto, d.buf.length() == 0);
         if is_hex && !auto && !auto_previews(file_kind) {
             self.change_to_auto(); // 手で HEX にした文字のファイル
-        } else if is_hex || is_arch || (empty && auto_previews(file_kind)) {
+        } else if is_hex || is_arch || d.st.borrow().unread || (empty && auto_previews(file_kind)) {
             self.change_encoding(Encoding::Utf8);
         }
     }
@@ -3802,6 +3962,8 @@ impl Ui {
                 self.set_preview(false);
                 d.preview_as.set(Some(k).filter(|k| *k != file_kind));
                 self.reopen_as_text(is_hex, is_arch, file_kind);
+                // 読み直しが始まったなら、終わってから Preview にする（今はまだ HEX の本文のまま）
+                d.preview_after_load.set(d.st.borrow().loading);
                 self.set_preview(true);
             }
             Pick::View(viewmode::View::Text) => {
@@ -4050,8 +4212,9 @@ impl Ui {
     }
 
     /// スマートケース: 大文字が 1 つも無い検索語は、大文字小文字を区別しない（`smart` が false なら常に区別する）。
-    fn ignore_case(needle: &str, smart: bool) -> bool {
-        smart && !needle.bytes().any(|b| b.is_ascii_uppercase())
+    /// 正規表現のときは `\S` などのエスケープの文字を大文字に数えない。
+    fn ignore_case(needle: &str, smart: bool, regex: bool) -> bool {
+        smart && !replace::has_upper(needle, regex)
     }
 
     /// 検索の一致位置。正規表現・単語単位がオフなら従来の検索（スマートケース）。
@@ -4063,7 +4226,7 @@ impl Ui {
         if !rx && !wd {
             return if smart { replace::find_all_smart(text, needle) } else { replace::find_all(text, needle) };
         }
-        replace::find_all_regex(text, needle, rx, Self::ignore_case(needle, smart), wd).unwrap_or_else(|e| {
+        replace::find_all_regex(text, needle, rx, Self::ignore_case(needle, smart, rx), wd).unwrap_or_else(|e| {
             log::info(TAG, &format!("regex: {e}"));
             self.find_err.set(true);
             Vec::new()
@@ -4077,7 +4240,7 @@ impl Ui {
             return self.search_hits(text, needle, smart).into_iter().map(|(s, e)| (s, e, with.to_string())).collect();
         }
         self.find_err.set(false);
-        replace::regex_replacements(text, needle, rx, Self::ignore_case(needle, smart), wd, with).unwrap_or_else(|_| {
+        replace::regex_replacements(text, needle, rx, Self::ignore_case(needle, smart, rx), wd, with).unwrap_or_else(|_| {
             self.find_err.set(true);
             Vec::new()
         })
@@ -4100,6 +4263,7 @@ impl Ui {
     /// 全文を 1 回だけ読み、1 回の編集として書き戻す（「元に戻す」1 回で全て戻る）。置換結果の中は再走査しない。
     /// Repl: いま選んでいる一致を置換欄の文字列に置き換えて、次の一致へ進む（選んでいなければ最初の一致を選ぶだけ）。
     fn replace_one_bar(&self) {
+        self.flush_find();
         if self.archive_tree_active() {
             self.flash(crate::lang::tr("フォルダ・zip の一覧では置換できません", "Replace is not available in a folder / zip listing"));
             return;
@@ -4116,21 +4280,32 @@ impl Ui {
         let smart = self.last_smart.get();
         let text = d.buf.text();
         let with = self.find_bar.replace.value();
-        let reps = self.search_replacements(&text, &needle, smart, &with);
         let sel = d.buf.selection_position().map(|(a, b)| (a.min(b).max(0) as usize, a.max(b).max(0) as usize));
-        if let Some((s, e, with)) = reps.iter().find(|r| Some((r.0, r.1)) == sel) {
-            let (s, e) = (*s, *e);
-            let mut b = d.buf.clone();
-            b.replace(s as i32, e as i32, with);
-            b.unselect();
-            self.editor.clone().set_insert_position((s + with.len()) as i32);
-            let n = self.highlight(&needle, smart);
-            self.show_find_count(&needle, n);
-        }
-        self.find_move(true, true);
+        // 選んでいる範囲が一致の 1 つなら、その 1 つだけの置換文字列を作る（全部の一致の置換文字列は作らない）
+        let rep = sel.filter(|sel| self.search_hits(&text, &needle, smart).contains(sel)).and_then(|(s, e)| {
+            let (rx, wd) = (self.find_bar.regex(), self.find_bar.word());
+            if !rx && !wd {
+                return Some((s, e, with.clone()));
+            }
+            replace::replacement_at(&text, &needle, rx, Self::ignore_case(&needle, smart, rx), wd, &with, (s, e)).ok().flatten().map(|w| (s, e, w))
+        });
+        drop(text);
+        let Some((s, e, with)) = rep else {
+            self.find_move(true, true);
+            return;
+        };
+        let mut b = d.buf.clone();
+        b.replace(s as i32, e as i32, &with);
+        b.unselect();
+        self.editor.clone().set_insert_position((s + with.len()) as i32);
+        // 強調で見つけた範囲を、そのまま次の一致への移動に使う
+        let hits = self.highlight_hits(&needle, smart);
+        self.show_find_count(&needle, hits.len());
+        self.select_hit(&hits, true, true);
     }
 
     fn replace_all_bar(&self) {
+        self.flush_find();
         if self.archive_tree_active() {
             self.flash(crate::lang::tr("フォルダ・zip の一覧では置換できません", "Replace is not available in a folder / zip listing"));
             return;
@@ -4353,8 +4528,7 @@ impl Ui {
         ed.set_linenumber_fgcolor(rgb(color_subtext()));
         if self.styled.get() {
             // Search のハイライトの「通常」の文字色と地色もパレットに合わせる
-            let sb = self.ensure_sbuf(&self.doc());
-            ed.set_highlight_data_ext(sb, Self::style_table(self.font.get(), self.size.get()));
+            self.attach_styles(&self.doc(), self.font.get(), self.size.get());
         }
         ed.redraw();
         self.refresh_preview();
@@ -4381,10 +4555,21 @@ impl Ui {
         ed.set_linenumber_font(font);
         self.find_bar.input.clone().set_text_font(font);
         if self.styled.get() {
-            let sb = self.ensure_sbuf(&self.doc());
-            ed.set_highlight_data_ext(sb, Self::style_table(font, self.size.get()));
+            self.attach_styles(&self.doc(), font, self.size.get());
         }
         ed.redraw();
+    }
+
+    /// 文書のスタイルバッファを編集領域に付ける。大きな文書（色分けも強調もしない大きさ）で、まだスタイルバッファが無ければ、
+    /// 本文と同じ大きさのバッファを作らずに外す（一度でも検索や色分けを使うと、以後の全文書に作っていた）。
+    fn attach_styles(&self, d: &Doc, font: Font, size: i32) {
+        let mut ed = self.editor.clone();
+        if d.sbuf.borrow().is_none() && d.buf.length() > LIVE_COUNT_LIMIT {
+            detach_styles(&ed);
+        } else {
+            let sb = self.ensure_sbuf(d);
+            ed.set_highlight_data_ext(sb, Self::style_table(font, size));
+        }
     }
 
     /// 文書のスタイルバッファ（まだ無ければ本文と同じ長さで作る）。
@@ -4430,6 +4615,11 @@ impl Ui {
     /// `needle` と同じ箇所を全て黄色にして、その数を返す。空なら強調を消す（0）。
     /// `smart` なら大文字小文字を（小文字だけで探すときは）無視する。
     fn highlight(&self, needle: &str, smart: bool) -> usize {
+        self.highlight_hits(needle, smart).len()
+    }
+
+    /// 強調を付け、見つかった範囲を返す（移動にそのまま使えるように）。
+    fn highlight_hits(&self, needle: &str, smart: bool) -> Vec<(usize, usize)> {
         let d = self.doc();
         let path = d.st.borrow().path.clone();
         let syntax = code::has_syntax(path.as_deref()) && !d.st.borrow().hex;
@@ -4439,7 +4629,7 @@ impl Ui {
                 let mut sb = sb.clone();
                 sb.set_text(&"A".repeat(d.buf.length() as usize));
             }
-            return 0;
+            return Vec::new();
         }
         let text = d.buf.text();
         let hits = if needle.is_empty() {
@@ -4460,7 +4650,7 @@ impl Ui {
         // 英字だけなので常に有効な UTF-8
         sb.set_text(std::str::from_utf8(&styles).unwrap_or(""));
         self.editor.clone().redraw();
-        hits.len()
+        hits
     }
 
     /// 検索バーの件数の欄。
@@ -4514,11 +4704,13 @@ impl Ui {
         self.set_find_count(&text);
     }
 
-    /// フォルダ・zip の中のファイルの本文を、裏で探す（フォルダ・zip だけ。tar 系は名前だけ）。
+    /// フォルダ・zip・ディスクのイメージの中のファイルの本文を、裏で探す（tar 系は名前だけ）。
     fn start_content_search(&self, d: &Rc<Doc>, needle: String, gen: u64) {
         let Some(root) = d.st.borrow().path.clone() else { return };
-        if !archive::can_rename(&root) {
-            return; // tar 系は目録しか読めない
+        if !archive::can_search_contents(&root) {
+            // tar 系は目録しか読めない。本文の一致は無しとして終える（「検索中…」のまま残さない）
+            self.tx.send(Msg::ArchiveContent(d.id, needle, Vec::new()));
+            return;
         }
         let Some(entries) = d.archive.borrow().clone() else { return };
         let (id, tx, cur) = (d.id, self.tx, self.arch_gen.clone());
@@ -4556,7 +4748,28 @@ impl Ui {
 
     /// 検索バーの文字列が変わった: 全てを強調し、いまの位置から先の最初の 1 件を選ぶ（入力しても飛ばない）。
     /// フォルダ・zip のタブでは、一覧を一致する名前だけに絞る。
+    /// 検索欄の入力を 0.1 秒待ってまとめてから探す（連打のたびに全文を探さない）。
+    fn schedule_find_changed(self: &Rc<Self>) {
+        if self.find_pending.replace(true) {
+            return;
+        }
+        let ui = Rc::clone(self);
+        app::add_timeout3(FIND_DELAY_SECS, move |_| {
+            if ui.find_pending.get() {
+                ui.find_changed();
+            }
+        });
+    }
+
+    /// 待っている検索欄の入力があれば、いま探す（Enter・F3・置換が、古い文字列で動かないように）。
+    fn flush_find(&self) {
+        if self.find_pending.get() {
+            self.find_changed();
+        }
+    }
+
     fn find_changed(&self) {
+        self.find_pending.set(false);
         let needle = self.find_bar.input.value();
         *self.last_search.borrow_mut() = needle.clone();
         self.last_smart.set(true);
@@ -4564,10 +4777,16 @@ impl Ui {
             self.archive_find(true);
             return;
         }
-        let n = self.highlight(&needle, true);
-        self.show_find_count(&needle, n);
-        if n > 0 {
-            self.find_move(true, true);
+        if self.doc().buf.length() > LIVE_COUNT_LIMIT {
+            // 大きな文書は、打つたびには探さない（Enter・F3 で探す）。前の強調は消す
+            self.highlight("", true);
+            self.set_find_count(if needle.is_empty() { "" } else { crate::lang::tr("Enter で検索", "Press Enter to search") });
+            return;
+        }
+        let hits = self.highlight_hits(&needle, true);
+        self.show_find_count(&needle, hits.len());
+        if !hits.is_empty() {
+            self.select_hit(&hits, true, true);
         }
     }
 
@@ -4581,7 +4800,12 @@ impl Ui {
             return;
         }
         let syntax = code::has_syntax(d.st.borrow().path.as_deref()) || d.update.borrow().is_some();
-        if (needle.is_empty() && !syntax) || d.buf.length() > LIVE_COUNT_LIMIT {
+        if needle.is_empty() && !syntax {
+            // 前の検索の強調がこの文書に残っていれば消す（文書ごとにスタイルを持つので、切り替えた先に古い黄色が残る）
+            self.highlight("", false);
+            return;
+        }
+        if d.buf.length() > LIVE_COUNT_LIMIT {
             return;
         }
         let n = self.highlight(&needle, self.last_smart.get());
@@ -4596,11 +4820,12 @@ impl Ui {
             self.focus_find();
         } else if *self.last_search.borrow() != needle {
             self.find_changed();
-        } else {
-            if !self.archive_tree_active() {
-                self.highlight(&needle, true);
-            }
+        } else if self.archive_tree_active() || self.find_pending.get() {
             self.find_move(true, false);
+        } else {
+            // 強調と移動で同じ規則（last_smart）を使い、見つけた範囲をそのまま移動に使う（全文を 2 度探さない）
+            let hits = self.highlight_hits(&needle, self.last_smart.get());
+            self.select_hit(&hits, true, false);
         }
     }
 
@@ -4751,6 +4976,14 @@ impl Ui {
     /// 検索中の文字列の、次（または前）の 1 件を選ぶ。末尾（先頭）の先は反対側へ戻る。
     /// `keep_current` なら、いま選んでいる一致もそのまま使う（入力のたびに先へ飛ばないように）。
     fn find_move(&self, forward: bool, keep_current: bool) {
+        if self.find_pending.get() {
+            // 入力を待っている間の Enter: いまの文字列で探し直す（強調と最初の一致への移動は find_changed がする）
+            let before = self.last_search.borrow().clone();
+            self.find_changed();
+            if *self.last_search.borrow() != before && self.doc().buf.length() <= LIVE_COUNT_LIMIT {
+                return;
+            }
+        }
         let needle = self.last_search.borrow().clone();
         if needle.is_empty() {
             self.focus_find(); // 何も探していなければ、検索バーへ移る
@@ -4778,6 +5011,13 @@ impl Ui {
         let d = self.doc();
         let text = d.buf.text();
         let hits = self.search_hits(&text, &needle, self.last_smart.get());
+        drop(text);
+        self.select_hit(&hits, forward, keep_current);
+    }
+
+    /// 見つかった範囲から、カーソルの次（前）の一致を選ぶ。
+    fn select_hit(&self, hits: &[(usize, usize)], forward: bool, keep_current: bool) {
+        let d = self.doc();
         if hits.is_empty() {
             self.set_find_count(crate::lang::tr("見つかりません", "Not found"));
             if !self.find_bar.is_open() {
@@ -5058,6 +5298,12 @@ impl Ui {
             self.open_site(&latest.page);
             return;
         };
+        // 確かめる SHA-256 が無い配布ファイルは、落として入れ替えずに配布ページを開く
+        let Some(sha256) = update::sha256_of(latest, &url) else {
+            log::warn(TAG, "update: no sha256 digest for the asset; opening the release page");
+            self.open_site(&latest.page);
+            return;
+        };
         if self.updating.replace(true) {
             self.flash(crate::lang::tr("新しい版を落としています…", "Downloading the new version..."));
             return;
@@ -5066,7 +5312,7 @@ impl Ui {
         log::info(TAG, &format!("update: download {}", latest.tag));
         let tx = self.tx;
         thread::spawn(move || {
-            tx.send(Msg::UpdateReady(install_update(&url)));
+            tx.send(Msg::UpdateReady(install_update(&url, sha256)));
             app::awake();
         });
     }
@@ -5132,6 +5378,13 @@ impl Ui {
     fn remember_recent(&self, p: PathBuf) {
         if self.is_config_file(&p) {
             return;
+        }
+        // ほかのウィンドウが書いた分を先に取り込む（取り込まないと、書くときに相手の履歴を消してしまう）
+        if let Some(disk) = self.config_path.as_deref().filter(|c| c.exists()).map(config::load) {
+            let merged = recent::merge(&self.recent.borrow(), &disk.recent, recent::MAX);
+            *self.recent.borrow_mut() = merged;
+            let merged = recent::merge(&self.path_history.borrow(), &disk.history, pathlog::MAX);
+            *self.path_history.borrow_mut() = merged;
         }
         pathlog::push(&mut self.path_history.borrow_mut(), p.clone());
         recent::push(&mut self.recent.borrow_mut(), p);
@@ -5209,7 +5462,17 @@ impl Ui {
         self.persist_skip(None);
     }
 
+    /// 少し後に設定を書く（続けて呼ばれても 1 回だけ。終了するときは `quit` などの `persist` が今の状態を書く）。
+    fn persist_soon(&self) {
+        if self.persist_pending.replace(true) {
+            return;
+        }
+        let tx = self.tx;
+        app::add_timeout3(PERSIST_DELAY_SECS, move |_| tx.send(Msg::Persist));
+    }
+
     fn persist_skip(&self, skip: Option<u64>) {
+        self.persist_pending.set(false); // 今の状態を書くので、予約の分も済む
         let Some(path) = self.config_path.clone() else { return };
         match config::save(&path, &self.current_config_skip(skip)) {
             Ok(false) => {}
@@ -5370,7 +5633,7 @@ impl Ui {
         } else {
             self.persist(); // custom_* を書いてから開く
             self.open_config();
-            self.flash("custom_* を書き換えて保存すると反映されます（theme=custom で使う）");
+            self.flash(crate::lang::tr("custom_* を書き換えて保存すると反映されます（theme=custom で使う）", "Edit custom_* and save to apply it (use theme=custom)"));
         }
     }
 
@@ -5405,7 +5668,7 @@ impl Ui {
             return;
         }
         self.apply_size(n);
-        self.persist();
+        self.persist_soon(); // Ctrl+ホイールでは続けて呼ばれる。1 段ごとに書き込み（fsync）しない
         self.flash(&if crate::lang::is_en() { format!("Size: {n}") } else { format!("文字サイズ: {n}") });
     }
 
@@ -5418,8 +5681,7 @@ impl Ui {
         self.refresh_gutter_size_only();
         self.apply_gutter();
         if self.styled.get() {
-            let sb = self.ensure_sbuf(&self.doc());
-            ed.set_highlight_data_ext(sb, Self::style_table(self.font.get(), n));
+            self.attach_styles(&self.doc(), self.font.get(), n);
         }
         ed.show_insert_position();
         ed.redraw();
@@ -5613,6 +5875,12 @@ impl Ui {
     fn poll_mouse(self: &Rc<Self>) {
         let u = Rc::clone(self);
         app::add_timeout3(0.1, move |_| {
+            // 最小化している（窓が見えない）間は何もせず、間を空けて見に行く（0.1 秒ごとに起きない）
+            if !u.win.visible() {
+                let u2 = Rc::clone(&u);
+                app::add_timeout3(0.5, move |_| u2.poll_mouse());
+                return;
+            }
             let (left, right) = {
                 let (mx, my) = app::get_mouse();
                 let b = &u.body;
@@ -5849,7 +6117,15 @@ impl Ui {
                     rows.push((crate::lang::tr("更新日時", "Modified").into(), platform::local_datetime(t)));
                 }
             }
-            rows.extend(file_meta_rows(p));
+            if audiometa::supports(p) && d.audio.borrow().is_none() {
+                self.start_audio_info(&d, p.to_path_buf()); // 読めたら右パネルを作り直す（on_audio）
+            }
+            let audio = d.audio.borrow();
+            let info = match audio.as_ref() {
+                Some(Ok(a)) => a.info.as_ref().ok(),
+                _ => None,
+            };
+            rows.extend(file_meta_rows(p, info));
         }
         let text = d.buf.text();
         let is_arch = d.archive.borrow().is_some();
@@ -5912,6 +6188,11 @@ impl Ui {
         let x = ed.x() + self.gutter_width() + 4;
         let top_pos = ed.xy_to_position(x, ed.y() + 2, PositionType::Cursor);
         let bottom_pos = ed.xy_to_position(x, ed.y() + ed.h() - app::scrollbar_size() - 2, PositionType::Cursor);
+        // 同じ文書・同じ本文・同じ表示位置なら数え直さない（先頭から数えるので、大きな文書の末尾では重い）
+        let view_key = (d.id, d.edits.get(), top_pos, bottom_pos);
+        if self.side_view_key.replace(view_key) == view_key {
+            return;
+        }
         let top = d.buf.count_lines(0, top_pos);
         let visible = d.buf.count_lines(top_pos, bottom_pos) + 1;
         let changed = {
@@ -5973,9 +6254,17 @@ impl Ui {
             self.editor.clone().set_insert_position(pos);
             log::info(TAG, &format!("eol: {} -> {}", cur.label(), to.label()));
         }
-        d.st.borrow_mut().eol = to;
+        {
+            // 本文が同じでも、保存すると改行コードが変わる。未保存の印を付けないと、閉じるときに確かめず変換が消える
+            let mut st = d.st.borrow_mut();
+            st.eol = to;
+            if to != cur {
+                st.dirty = true;
+            }
+        }
         self.flash(&if crate::lang::is_en() { format!("Line ending: {}", to.label()) } else { format!("改行コード: {}", to.label()) });
         self.refresh_title();
+        self.refresh_tabs();
     }
 
     fn goto_line(&self) {
@@ -6030,13 +6319,18 @@ impl Ui {
     fn autosave_tick(&self) {
         let docs: Vec<Rc<Doc>> = self.docs.borrow().clone();
         for d in docs {
-            let (path, enc, bom, known) = {
+            let (path, enc, bom, eol, known) = {
                 let st = d.st.borrow();
                 if !st.dirty || st.loading || st.hex {
                     continue;
                 }
+                // 文字のまま書くと元のファイルを壊すもの（NBT・チャンク・名前の一覧・画像のメタデータ・本文を読んでいない
+                // Preview）は、変換や確認のある手動の保存に任せる
+                if st.unread || st.nbt.is_some() || st.region_list || st.chunk_of.is_some() || st.meta_of.is_some() || st.arch_of.is_some() || d.archive.borrow().is_some() {
+                    continue;
+                }
                 match st.path.clone() {
-                    Some(p) => (p, st.encoding, st.bom, st.stamp),
+                    Some(p) => (p, st.encoding, st.bom, st.eol, st.stamp),
                     None => continue,
                 }
             };
@@ -6048,7 +6342,9 @@ impl Ui {
                 }
                 continue;
             }
-            let encoded = document::encode_for_save(&d.buf.text(), enc, bom);
+            // 手動の保存と同じく、CRLF の文書は CRLF に戻して書く（編集中の本文は LF）
+            let text = if eol == Eol::Crlf { eol::lf_to_crlf(&d.buf.text()) } else { d.buf.text() };
+            let encoded = document::encode_for_save(&text, enc, bom);
             if encoded.lossy_count > 0 {
                 log::warn(TAG, &format!("auto save skipped: {} で表せない文字があります", enc.label()));
                 continue;
@@ -6880,6 +7176,8 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         styled: Cell::new(false),
         font: Cell::new(start_font),
         count_pending: Cell::new(false),
+        find_pending: Cell::new(false),
+        persist_pending: Cell::new(false),
         dnd_dropped: Cell::new(false),
         recent: RefCell::new(cfg.recent.clone()),
         path_history: RefCell::new(cfg.history.clone()),
@@ -6905,6 +7203,7 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         side_w: Cell::new(side_w),
         map_pref: Cell::new(sidepanel::MapMode::from_config(cfg.archive_view.as_deref())),
         unsaved_sig: Cell::new(0),
+        unsaved_files: RefCell::new(std::collections::HashMap::new()),
         unsaved_soon: Cell::new(false),
         view_states: RefCell::new(config_path.as_deref().and_then(Path::parent).map(viewstate::load).unwrap_or_default()),
         peek_at: Cell::new(None),
@@ -6914,6 +7213,7 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         side_peeking: Cell::new(false),
         alt_armed: Cell::new(false),
         side_key: Cell::new((0, -1, false, 0)),
+        side_view_key: Cell::new((0, 0, -1, -1)),
         pin: pin.clone(),
         bar: bar.clone(),
         top_pin: top_pin.clone(),
@@ -7165,13 +7465,18 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
                 Msg::Tab(TabCmd::Move(id, to)) => ui.move_tab(id, to),
                 Msg::Tab(TabCmd::Detach(id, x, y)) => ui.detach_tab(id, x, y),
                 Msg::Ipc(req) => ui.on_ipc(req),
+                Msg::Persist => {
+                    if ui.persist_pending.get() {
+                        ui.persist();
+                    }
+                }
                 Msg::Find(FindCmd::Search) => ui.search_button(),
                 Msg::Find(FindCmd::ClearReplace) => {
                     let mut r = ui.find_bar.replace.clone();
                     r.set_value("");
                     let _ = r.take_focus();
                 }
-                Msg::Find(FindCmd::Changed) => ui.find_changed(),
+                Msg::Find(FindCmd::Changed) => ui.schedule_find_changed(),
                 Msg::Find(FindCmd::ToggleRegex) => ui.toggle_mode(true),
                 Msg::Find(FindCmd::ToggleWord) => ui.toggle_mode(false),
                 Msg::Find(FindCmd::ReplaceOne) => ui.replace_one_bar(),

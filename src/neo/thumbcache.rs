@@ -83,7 +83,7 @@ pub fn list_bytes(b: &[u8]) -> Result<Vec<Entry>, String> {
 }
 
 fn read_all(p: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(p).map_err(|e| e.to_string())
+    super::document::read_capped(p, 1024 * 1024 * 1024)
 }
 
 pub fn list_file(p: &Path) -> Result<Vec<Entry>, String> {

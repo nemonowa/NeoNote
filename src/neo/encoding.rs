@@ -63,6 +63,19 @@ impl Encoding {
         }
     }
 
+    /// 厳密に復号できるかだけを調べる（本文の写しを作らない。自動判定で、読む前に何度も試すため）。
+    pub fn is_valid(self, bytes: &[u8]) -> bool {
+        match self {
+            Encoding::Utf8 => std::str::from_utf8(bytes).is_ok(),
+            Encoding::Iso8859_1 => true,
+            Encoding::UsAscii => bytes.is_ascii(),
+            Encoding::Windows31J => valid_rs(SHIFT_JIS, bytes),
+            Encoding::EucJp => valid_rs(EUC_JP, bytes),
+            Encoding::Utf16Le => valid_rs(UTF_16LE, bytes),
+            Encoding::Utf16Be => valid_rs(UTF_16BE, bytes),
+        }
+    }
+
     /// 変換する。表現できない文字は `?` にして続行し、その件数と最初の位置を返す。
     /// 呼び出し側は `lossy_count > 0` のとき保存前に必ず警告すること。
     pub fn encode(self, text: &str) -> Encoded {
@@ -118,6 +131,22 @@ fn decode_rs(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> Result<String
         encoding_rs::DecoderResult::InputEmpty => Ok(out),
         encoding_rs::DecoderResult::Malformed(bad, ahead) => Err(read.saturating_sub(bad as usize + ahead as usize)),
         encoding_rs::DecoderResult::OutputFull => Err(read),
+    }
+}
+
+/// encoding_rs で厳密に復号できるか（小さな作業用の領域へ少しずつ復号して捨てる）。
+fn valid_rs(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> bool {
+    let mut dec = enc.new_decoder_without_bom_handling();
+    let mut buf = [0u8; 16 * 1024];
+    let mut pos = 0;
+    loop {
+        let (res, read, _) = dec.decode_to_utf8_without_replacement(&bytes[pos..], &mut buf, true);
+        pos += read;
+        match res {
+            encoding_rs::DecoderResult::InputEmpty => return true,
+            encoding_rs::DecoderResult::Malformed(..) => return false,
+            encoding_rs::DecoderResult::OutputFull => {}
+        }
     }
 }
 
@@ -209,10 +238,10 @@ pub fn detect(bytes: &[u8]) -> Detected {
     if bytes.starts_with(&UTF8_BOM) {
         return Detected::Text { encoding: Encoding::Utf8, bom: true };
     }
-    if bytes.starts_with(&UTF16LE_BOM) && !bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) && Encoding::Utf16Le.decode(&bytes[2..]).is_ok() {
+    if bytes.starts_with(&UTF16LE_BOM) && !bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) && Encoding::Utf16Le.is_valid(&bytes[2..]) {
         return Detected::Text { encoding: Encoding::Utf16Le, bom: true };
     }
-    if bytes.starts_with(&UTF16BE_BOM) && Encoding::Utf16Be.decode(&bytes[2..]).is_ok() {
+    if bytes.starts_with(&UTF16BE_BOM) && Encoding::Utf16Be.is_valid(&bytes[2..]) {
         return Detected::Text { encoding: Encoding::Utf16Be, bom: true };
     }
     if let Some(encoding) = guess_utf16_without_bom(bytes) {
@@ -224,7 +253,7 @@ pub fn detect(bytes: &[u8]) -> Detected {
         return Detected::Binary;
     }
     for enc in [Encoding::Utf8, Encoding::Windows31J, Encoding::EucJp] {
-        if enc.decode(bytes).is_ok() {
+        if enc.is_valid(bytes) {
             return Detected::Text { encoding: enc, bom: false };
         }
     }
@@ -252,6 +281,18 @@ pub fn with_bom(enc: Encoding, mut bytes: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::*;
     const SJIS_TEST: [u8; 6] = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67]; // テスト
+
+    #[test]
+    fn is_valid_agrees_with_decode() {
+        let mut big = "あいう".repeat(20_000).into_bytes(); // 作業用の領域より長い
+        let cases: Vec<Vec<u8>> = vec![b"abc".to_vec(), b"ab\xFFcd".to_vec(), SJIS_TEST.to_vec(), b"abc\x83".to_vec(), b"a\x00\xe5\x65".to_vec(), b"a\x00\x00\xd8".to_vec(), big.clone(), { big.push(0xFF); big }];
+        let all = [Encoding::Utf8, Encoding::Windows31J, Encoding::EucJp, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Iso8859_1, Encoding::UsAscii];
+        for c in &cases {
+            for e in all {
+                assert_eq!(e.is_valid(c), e.decode(c).is_ok(), "{e:?} {:?}", &c[..c.len().min(8)]);
+            }
+        }
+    }
 
     #[test]
     fn detect_order() {

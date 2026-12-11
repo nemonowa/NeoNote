@@ -219,6 +219,18 @@ pub fn parse_hsv(s: &str) -> Option<Rgb> {
     Some(hsv_to_rgb(f(5)?, f(6)?, f(7)?))
 }
 
+/// `#…` の 16 進が色らしいか。直前が英数字・`.`・`/`・`&` なら URL の `page.html#add` や `&#123;` なので違う。
+/// 数字だけの `#123` は、直前（空白を飛ばして）が文字なら「issue #123」のような番号とみなす（`color: #333` は色）。
+fn hex_color_context(before: &str, hex: &str) -> bool {
+    if before.chars().next_back().is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '.' | '/' | '&' | '#' | '-')) {
+        return false;
+    }
+    if hex.bytes().all(|b| b.is_ascii_digit()) {
+        return !before.trim_end().chars().next_back().is_some_and(char::is_alphanumeric);
+    }
+    true
+}
+
 /// 色の表記を 1 つ先へ進める: `#16 進` → `rgb()` → `hsv()` → `#16 進`。透明度つきの表記は変えない。
 pub fn color_cycle(s: &str) -> String {
     color_re()
@@ -226,6 +238,10 @@ pub fn color_cycle(s: &str) -> String {
             let all = c.get(0).map_or("", |m| m.as_str());
             if let Some(h) = c.get(1) {
                 let h = h.as_str();
+                let start = c.get(0).map_or(0, |m| m.start());
+                if !hex_color_context(&s[..start], h) {
+                    return all.to_string();
+                }
                 let full: String = if h.len() == 3 { h.chars().flat_map(|x| [x, x]).collect() } else { h.to_string() };
                 let v = u32::from_str_radix(&full, 16).unwrap_or(0);
                 return rgb_text(((v >> 16) as u8, (v >> 8) as u8, v as u8));
@@ -331,14 +347,31 @@ pub fn html_unescape(s: &str) -> String {
 /// 半角カタカナ（U+FF65〜U+FF9F）に対応する全角。
 const HALF_KANA: &str = "・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
 
+/// `HALF_KANA` を配列にしたもの（1 文字ごとに文字列を先頭から数え直さない）。
+fn half_kana_table() -> &'static [char] {
+    static T: OnceLock<Vec<char>> = OnceLock::new();
+    T.get_or_init(|| HALF_KANA.chars().collect())
+}
+
+/// 全角カタカナ → 半角の表（線形に探さない）。
+fn full_kana_table() -> &'static std::collections::HashMap<char, char> {
+    static T: OnceLock<std::collections::HashMap<char, char>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for (i, &k) in half_kana_table().iter().enumerate() {
+            m.entry(k).or_insert_with(|| char::from_u32(0xFF65 + i as u32).unwrap_or(k));
+        }
+        m
+    })
+}
+
 fn half_kana_to_full(c: char) -> Option<char> {
     let i = (c as u32).checked_sub(0xFF65)? as usize;
-    HALF_KANA.chars().nth(i)
+    half_kana_table().get(i).copied()
 }
 
 fn full_kana_to_half(c: char) -> Option<char> {
-    let i = HALF_KANA.chars().position(|k| k == c)?;
-    char::from_u32(0xFF65 + i as u32)
+    full_kana_table().get(&c).copied()
 }
 
 /// 濁点・半濁点の付いた全角カタカナを、元の字と、付く点（0 = ゛、1 = ゜）に分ける。
@@ -498,7 +531,7 @@ fn join_case(words: &[String], case: Case) -> String {
 
 fn ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*").expect("名前の正規表現"))
+    RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z][A-Za-z0-9]*)*").expect("名前の正規表現"))
 }
 
 /// 名前の書き方を `snake_case` → `camelCase` → `PascalCase` → `kebab-case` → `snake_case` と進める。
@@ -577,6 +610,8 @@ mod tests {
         assert_eq!(case_cycle("user-name"), "user_name");
         assert_eq!(case_cycle("parseHTTPServer"), "ParseHttpServer");
         assert_eq!(case_cycle("one two"), "one two", "1 語の名前は変えない");
+        // 数字で始まる区切りは名前の続きではない（i-1 は引き算）
+        assert_eq!(case_cycle("a[i-1] = max_id"), "a[i-1] = maxId");
     }
 
     #[test]
@@ -619,6 +654,8 @@ mod tests {
         assert_eq!(color_cycle("hsv(220, 75%, 80%)"), "#3366cc");
         assert_eq!(color_cycle("color: #ff0000; x: rgb(300, 0, 0)"), "color: rgb(255, 0, 0); x: rgb(300, 0, 0)");
         assert_eq!(color_cycle("#define #12345678"), "#define #12345678", "色でない・透明度つきは変えない");
+        assert_eq!(color_cycle("fixes #123, see page.html#add"), "fixes #123, see page.html#add", "番号やページ内リンクは色でない");
+        assert_eq!(color_cycle("&#123; color: #333"), "&#123; color: rgb(51, 51, 51)");
         for c in [(0, 0, 0), (12, 200, 99), (255, 255, 255), (128, 64, 255)] {
             let (h, s, v) = rgb_to_hsv(c);
             assert_eq!(hsv_to_rgb(h, s, v), c);

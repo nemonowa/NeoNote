@@ -32,6 +32,10 @@ enum V {
 const WINDOW: usize = 2048;
 /// 出す文字の上限（小窓に収める）。
 const MAX_CHARS: usize = 200;
+/// 入れ子の深さの上限（`[[[[…` の深い入れ子で、読み・書き出しの再帰がスタックを使い果たさないように）。
+const MAX_DEPTH: usize = 64;
+/// 試す `{…}` の候補の数の上限（深い入れ子で、候補ごとに読み直す時間が 2 乗にならないように）。
+const MAX_TRIES: usize = 16;
 
 /// `line` の `at` を含むテキスト部品（`text` / `translate` を持つ一番外側の `{…}`）の範囲と、その見た目。
 pub fn at(line: &str, at: usize) -> Option<(Range<usize>, Vec<Span>)> {
@@ -69,7 +73,7 @@ pub fn at(line: &str, at: usize) -> Option<(Range<usize>, Vec<Span>)> {
     }
     // 外側（長い）から
     starts.sort_by_key(|&(s, e)| std::cmp::Reverse(e - s));
-    for (s, e) in starts {
+    for (s, e) in starts.into_iter().take(MAX_TRIES) {
         let Some(v) = parse(&line[s..e]) else { continue };
         if let V::Obj(kv) = &v {
             if kv.iter().any(|(k, _)| k == "text" || k == "translate") {
@@ -85,7 +89,7 @@ pub fn at(line: &str, at: usize) -> Option<(Range<usize>, Vec<Span>)> {
 }
 
 fn parse(s: &str) -> Option<V> {
-    let mut p = P { b: s.as_bytes(), i: 0 };
+    let mut p = P { b: s.as_bytes(), i: 0, depth: 0 };
     let v = p.value()?;
     p.ws();
     (p.i == p.b.len()).then_some(v)
@@ -94,6 +98,7 @@ fn parse(s: &str) -> Option<V> {
 struct P<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl P<'_> {
@@ -112,6 +117,15 @@ impl P<'_> {
         }
     }
     fn value(&mut self) -> Option<V> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let v = self.value_inner();
+        self.depth -= 1;
+        v
+    }
+    fn value_inner(&mut self) -> Option<V> {
         self.ws();
         match *self.b.get(self.i)? {
             b'{' => {
@@ -313,6 +327,16 @@ mod tests {
         let (_, s) = at(line, line.find('!').unwrap()).unwrap();
         assert_eq!(s.iter().map(|x| x.text.as_str()).collect::<String>(), "剣!");
         assert_eq!(s[1].style.color, Some((0xFF, 0x55, 0x55))); // 親の色を引き継ぐ
+    }
+
+    #[test]
+    fn deep_nesting_gives_none_without_overflowing() {
+        let n = WINDOW * 3;
+        let line = format!("{{\"text\":\"a\",\"extra\":{}1{}}}", "[".repeat(n), "]".repeat(n));
+        let _ = at(&line, 3); // 落ちなければよい
+        let nested = format!("{}{{\"text\":\"a\"}}{}", "{\"text\":\"b\",\"extra\":[".repeat(600), "]}".repeat(600));
+        assert!(nested.len() <= WINDOW * 8);
+        let _ = at(&nested, nested.len() / 2);
     }
 
     #[test]

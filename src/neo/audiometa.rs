@@ -210,21 +210,10 @@ fn parse_v2(b: &[u8]) -> Result<Option<V2>, String> {
         return Ok(Some(V2 { ver, region: region.min(b.len()), frames: Vec::new(), clean: false }));
     }
     let raw = &b[10..10 + size];
-    let body: Vec<u8> = if flags & 0x80 != 0 {
-        // タグ全体の非同期化（FF 00 → FF）を戻す
-        let mut o = Vec::with_capacity(raw.len());
-        let mut i = 0;
-        while i < raw.len() {
-            o.push(raw[i]);
-            if raw[i] == 0xFF && i + 1 < raw.len() && raw[i + 1] == 0 {
-                i += 1;
-            }
-            i += 1;
-        }
-        o
-    } else {
-        raw.to_vec()
-    };
+    // v2.3 はタグ全体の非同期化（FF 00 → FF）を戻してからフレームを読む。v2.4 は、フレームの大きさが非同期化した後の
+    // 大きさなので、全体を戻すと大きさがずれる（フレームごとに戻す）
+    let tag_unsync_v4 = ver == 4 && flags & 0x80 != 0;
+    let body: Vec<u8> = if flags & 0x80 != 0 && ver == 3 { deunsync(raw) } else { raw.to_vec() };
     let mut i = 0;
     if flags & 0x40 != 0 {
         // 拡張ヘッダーは読み飛ばす（書き直すときは付けない）
@@ -256,13 +245,31 @@ fn parse_v2(b: &[u8]) -> Result<Option<V2>, String> {
             clean = false;
             break;
         }
-        frames.push(Frame { id, flags: [body[i + 8], body[i + 9]], data: body[i + 10..i + 10 + sz].to_vec() });
+        let data = &body[i + 10..i + 10 + sz];
+        frames.push(Frame { id, flags: [body[i + 8], body[i + 9]], data: if tag_unsync_v4 { deunsync(data) } else { data.to_vec() } });
         i += 10 + sz;
     }
     if clean && body[i.min(body.len())..].iter().any(|&c| c != 0) {
         clean = false;
     }
+    if tag_unsync_v4 {
+        clean = false; // 表示はできるが、書き直すと非同期化の扱いを崩すので編集しない
+    }
     Ok(Some(V2 { ver, region, frames, clean }))
+}
+
+/// 非同期化（FF 00 → FF）を戻す。
+fn deunsync(raw: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        o.push(raw[i]);
+        if raw[i] == 0xFF && i + 1 < raw.len() && raw[i + 1] == 0 {
+            i += 1;
+        }
+        i += 1;
+    }
+    o
 }
 
 /// 文字コード付きの文字列をデコードする（NUL 区切りの複数値は `/` でつなぐ）。
@@ -319,6 +326,19 @@ fn comm_parse(data: &[u8]) -> Option<([u8; 3], String, String)> {
     let desc = decode_text(enc, &rest[..t])?;
     let text = decode_text(enc, &rest[t + tl..])?;
     Some((lang, desc, text))
+}
+
+/// キーを書くときに作るフレームの ID（comment は説明の違う COMM が並べられるので含めない）。
+fn frame_ids_of(key: &str) -> &'static [&'static [u8; 4]] {
+    match key {
+        "title" => &[b"TIT2"],
+        "artist" => &[b"TPE1"],
+        "album" => &[b"TALB"],
+        "year" => &[b"TYER", b"TDRC"],
+        "track" => &[b"TRCK"],
+        "genre" => &[b"TCON"],
+        _ => &[],
+    }
 }
 
 /// 編集の対象になるフレームか。対象なら、キーと値。
@@ -481,7 +501,11 @@ fn write_mp3(b: &[u8], items: &[(String, String)]) -> Result<Patch, String> {
                 return Err(crate::lang::tr("ID3 タグに読めない部分があるため、壊さないよう編集しません", "Not editing, because the ID3 tag has unreadable parts and editing could damage it").into());
             }
             let lang = v.frames.iter().find(|f| managed(f).is_some_and(|(k, _)| k == "comment")).and_then(|f| comm_parse(&f.data)).map(|(l, _, _)| l);
-            (v.ver, v.region, v.frames.iter().filter(|f| managed(f).is_none()).cloned().collect::<Vec<_>>(), lang.unwrap_or(*b"eng"))
+            // 書くキーと同じ ID のフレームは、フラグ付き（編集の対象外で表示もしない）でも残さない。残すと同じ ID が 2 つになり、
+            // 多くのプレーヤーは古い方を読む
+            let written: Vec<&[u8; 4]> = values.iter().filter(|(_, v)| !v.is_empty()).flat_map(|(k, _)| frame_ids_of(k).iter().copied()).collect();
+            let kept = v.frames.iter().filter(|f| managed(f).is_none() && !written.contains(&&f.id)).cloned().collect::<Vec<_>>();
+            (v.ver, v.region, kept, lang.unwrap_or(*b"eng"))
         }
         None => (3, 0, Vec::new(), *b"eng"),
     };
@@ -1114,6 +1138,34 @@ mod tests {
         let v = parse_v2(&out).unwrap().unwrap();
         assert!(v.clean && v.frames.iter().any(|f| &f.id == b"APIC" && f.data == [0, 1, 2, 3, 4, 5]));
         assert_eq!(audio_part(&out, v.region), &audio_frames(8)[..]);
+    }
+
+    #[test]
+    fn mp3_write_replaces_a_flagged_frame_with_the_same_id() {
+        // フラグ付きの TIT2 は編集の対象外だが、title を書くときに残すと TIT2 が 2 つになる
+        let mut flagged = frame_bytes(3, b"TIT2", b"\0Old");
+        flagged[9] = 0x40; // グループの印（v2.3 の書式のフラグ）
+        let b = mp3_with(3, &[flagged], 0, false);
+        let out = write(&b, "title=New\n").unwrap().apply(&b);
+        let v = parse_v2(&out).unwrap().unwrap();
+        assert_eq!(v.frames.iter().filter(|f| &f.id == b"TIT2").count(), 1);
+        assert_eq!(get(&items(&out).unwrap().1, "title"), Some("New"));
+    }
+
+    #[test]
+    fn id3v24_tag_level_unsync_is_read_per_frame_and_not_edited() {
+        // v2.4 のフレームの大きさは非同期化した後の大きさ。全体を戻してから読むと、次のフレームがずれる
+        let mut tit = frame_bytes(4, b"TIT2", &[0, 0xFF, 0, b'x']); // 本文は FF 00 x（戻すと FF x）
+        let tpe = frame_bytes(4, b"TPE1", b"\0Me");
+        tit.extend_from_slice(&tpe);
+        let mut b = b"ID3\x04\0\x80".to_vec();
+        b.extend_from_slice(&synchsafe_enc(tit.len()).unwrap());
+        b.extend_from_slice(&tit);
+        b.extend_from_slice(&audio_frames(8));
+        let it = items(&b).unwrap().1;
+        assert_eq!(get(&it, "title"), Some("\u{FF}x"));
+        assert_eq!(get(&it, "artist"), Some("Me"));
+        assert!(write(&b, "title=y\n").is_err());
     }
 
     #[test]

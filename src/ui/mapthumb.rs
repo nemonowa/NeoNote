@@ -47,9 +47,9 @@ impl Source {
                 if let Some(kind) = archive::image_kind(p) {
                     return archive::image_read(p, kind, rel, FILE_MAX).ok();
                 }
-                if archive::is_zip_path(p) && std::fs::metadata(p).is_ok_and(|m| m.len() <= 256 << 20) {
-                    let z = std::fs::read(p).ok()?;
-                    return archive::read_entry(&z, rel, FILE_MAX as usize).ok();
+                if archive::is_zip_path(p) {
+                    // 目録とその項目だけを読む（1 枚ごとに zip 全体を読み直さない）
+                    return archive::read_entry_file(p, rel, FILE_MAX as usize).ok();
                 }
                 None
             }

@@ -44,6 +44,11 @@ pub(crate) fn entry_text(bytes: &[u8], name: &str) -> Result<String, String> {
     archive::read_entry(bytes, name, MAX_XML).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// `entry_text` の、目録を読み終えた zip から読む形（同じ zip から多くの項目を読むとき）。
+pub(crate) fn index_text(z: &archive::ZipIndex, name: &str) -> Result<String, String> {
+    z.read(name, MAX_XML).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 // ------------------------------------------------------------------ 最小の XML 走査器
 
 pub(crate) enum Ev {

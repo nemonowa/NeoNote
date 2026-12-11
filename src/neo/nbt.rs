@@ -8,6 +8,8 @@ use std::fmt::Write;
 pub const MAX_RAW: usize = 256 * 1024 * 1024;
 /// 入れ子の深さの上限（Minecraft と同じ 512）。
 const MAX_DEPTH: usize = 512;
+/// 1 つのファイルから読むタグの数の上限。
+const MAX_TAGS: usize = 8_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tag {
@@ -92,7 +94,7 @@ pub struct NbtFile {
 
 /// NBT として開く拡張子（level.dat・playerdata・構造物・スケマティック）。
 pub fn is_nbt_path(p: &std::path::Path) -> bool {
-    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).is_some_and(|e| matches!(e.as_str(), "dat" | "dat_old" | "nbt" | "schematic" | "schem" | "litematic"))
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).is_some_and(|e| matches!(e.as_str(), "dat" | "dat_old" | "nbt" | "schematic" | "schem" | "litematic" | "mcc"))
 }
 
 /// ファイルの中身（包まれたまま）を SNBT の文字にする。
@@ -117,6 +119,9 @@ pub fn save_raw(file: &NbtFile, text: &str) -> Result<Vec<u8>, SnbtError> {
 struct Reader<'a> {
     b: &'a [u8],
     p: usize,
+    /// 読んだタグの数。1 バイトの Byte のリストでも 1 要素ごとにタグを作るので、数にも上限を付ける
+    /// （数百 KB の圧縮ファイルが数 GB のメモリに膨らまないように）。
+    tags: usize,
 }
 
 impl Reader<'_> {
@@ -149,6 +154,10 @@ impl Reader<'_> {
     fn payload(&mut self, id: u8, depth: usize) -> Result<Tag, String> {
         if depth > MAX_DEPTH {
             return Err(crate::lang::tr("入れ子が深すぎます", "Nesting is too deep").into());
+        }
+        self.tags += 1;
+        if self.tags > MAX_TAGS {
+            return Err(crate::lang::tr("タグが多すぎます", "Too many tags").into());
         }
         Ok(match id {
             1 => Tag::Byte(self.u8()? as i8),
@@ -201,7 +210,7 @@ impl Reader<'_> {
 
 /// 解凍済みのバイナリを読む。戻り値は (根の名前, 根の複合タグ)。
 pub fn read(raw: &[u8]) -> Result<(String, Tag), String> {
-    let mut r = Reader { b: raw, p: 0 };
+    let mut r = Reader { b: raw, p: 0, tags: 0 };
     let id = r.u8()?;
     if id != 10 {
         return Err(if crate::lang::is_en() { format!("Not NBT (the first tag is {id}, not a compound tag)") } else { format!("NBT ではありません（先頭のタグが複合タグではなく {id}）") });
@@ -537,10 +546,18 @@ impl Parser<'_> {
                         other => other,
                     });
                 }
-                c if c as u32 == q as u32 => return Ok(out),
+                c if c as u32 == q as u32 => return self.fits(out),
                 c => out.push(c),
             }
         }
+    }
+    /// NBT の文字列は長さを 2 バイトで書くので、65535 バイト（修正 UTF-8）を超える文字列は書けない。
+    /// 黙って切り詰めると保存で中身が欠けるので、読む段階で誤りにする。
+    fn fits(&self, s: String) -> Result<String, SnbtError> {
+        if encode_mutf8(&s).len() > u16::MAX as usize {
+            return Err(self.err(crate::lang::tr("文字列が長すぎます（NBT の文字列は 65535 バイトまで）", "String is too long (NBT strings are limited to 65535 bytes)")));
+        }
+        Ok(s)
     }
     fn bare(&mut self) -> String {
         let start = self.p;
@@ -554,7 +571,7 @@ impl Parser<'_> {
             Some(b'"' | b'\'') => self.quoted(),
             _ => {
                 let n = self.bare();
-                if n.is_empty() { Err(self.err(crate::lang::tr("名前がありません", "Missing name"))) } else { Ok(n) }
+                if n.is_empty() { Err(self.err(crate::lang::tr("名前がありません", "Missing name"))) } else { self.fits(n) }
             }
         }
     }
@@ -646,10 +663,11 @@ impl Parser<'_> {
                 if w.is_empty() {
                     return Err(self.err(crate::lang::tr("値として読めない文字です", "Character cannot be read as a value")));
                 }
-                Ok(number(&w).unwrap_or_else(|| {
-                    let _ = at;
-                    Tag::String(w)
-                }))
+                let _ = at;
+                match number(&w) {
+                    Some(t) => Ok(t),
+                    None => Ok(Tag::String(self.fits(w)?)),
+                }
             }
         }
     }
@@ -676,9 +694,19 @@ impl Parser<'_> {
             Tag::Long(v) => Some(v),
             _ => None,
         };
+        // 型に収まらない値を黙って切り詰める（[B;300] が 44 になる）と別の値で保存されるので、誤りにする
+        let (lo, hi) = match kind {
+            b'B' => (i8::MIN as i64, i8::MAX as i64),
+            b'I' => (i32::MIN as i64, i32::MAX as i64),
+            _ => (i64::MIN, i64::MAX),
+        };
         let mut vals = Vec::with_capacity(nums.len());
         for t in &nums {
-            vals.push(as_i64(t).ok_or_else(|| self.err(crate::lang::tr("配列の要素は整数にしてください", "Array elements must be integers")))?);
+            let v = as_i64(t).ok_or_else(|| self.err(crate::lang::tr("配列の要素は整数にしてください", "Array elements must be integers")))?;
+            if v < lo || v > hi {
+                return Err(self.err(if crate::lang::is_en() { format!("Array element {v} does not fit the array type") } else { format!("配列の要素 {v} が配列の型に収まりません") }));
+            }
+            vals.push(v);
         }
         Ok(match kind {
             b'B' => Tag::ByteArray(vals.iter().map(|&v| v as i8).collect()),
@@ -734,6 +762,18 @@ pub fn from_snbt(text: &str) -> Result<Tag, SnbtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_long_string_and_out_of_range_array_are_errors() {
+        let long = "a".repeat(70_000);
+        assert!(from_snbt(&format!("{{s:\"{long}\"}}")).is_err());
+        assert!(from_snbt(&format!("{{s:{long}}}")).is_err());
+        assert!(from_snbt(&format!("{{\"{long}\":1}}")).is_err());
+        assert!(from_snbt(&format!("{{s:\"{}\"}}", "a".repeat(65_535))).is_ok());
+        assert!(from_snbt("{a:[B;300]}").is_err());
+        assert!(from_snbt("{a:[I;3000000000L]}").is_err());
+        assert!(from_snbt("{a:[B;-128,127]}").is_ok());
+    }
 
     fn sample() -> Tag {
         Tag::Compound(vec![

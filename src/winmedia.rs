@@ -438,7 +438,9 @@ mod imp {
         fn drop(&mut self) {
             unsafe {
                 method!(self.engine, 42, fn() -> i32)(self.engine.0); // Shutdown
+                // MFShutdown の前に、Media Foundation の物を全部手放す（後で手放すと、終わった後の MF を呼んでしまう）
                 self.ex = None;
+                drop(std::mem::replace(&mut self.engine, Com(std::ptr::null_mut())));
                 MFShutdown();
             }
         }

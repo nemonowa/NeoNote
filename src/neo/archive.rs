@@ -289,16 +289,23 @@ impl List {
             if n > MAX_ENTRIES * 2 {
                 return None;
             }
-            let mut raw = vec![0u8; n * 8];
-            r.read_exact(&mut raw).ok()?;
+            // 長さは控えに書かれた値なので、確保は実際に読めた分だけにする（壊れた控えで巨大な確保をしない）
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut *r, (n * 8) as u64), &mut raw).ok()?;
+            if raw.len() != n * 8 {
+                return None;
+            }
             Some(raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
         }
         let n = u64_(r)? as usize;
         if n > (MAX_ENTRIES << 12) {
             return None;
         }
-        let mut blob = vec![0u8; n];
-        r.read_exact(&mut blob).ok()?;
+        let mut blob = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut *r, n as u64), &mut blob).ok()?;
+        if blob.len() != n {
+            return None;
+        }
         let restarts: Vec<usize> = u64s(r)?.into_iter().map(|x| x as usize).collect();
         let sizes = u64s(r)?;
         let dirs = u64s(r)?;
@@ -475,24 +482,36 @@ pub fn can_rename(p: &Path) -> bool {
     p.is_dir() || is_zip_path(p)
 }
 
+/// 中のファイルの本文を探せるか（search_contents が読む形式: フォルダ・zip・ext・NTFS・ISO・サムネイルのキャッシュなど）。
+pub fn can_search_contents(p: &Path) -> bool {
+    can_rename(p) || image_kind(p).is_some()
+}
+
 // ------------------------------------------------------------------ フォルダ
 
-/// 走査中の項目数（読込中の表示に使う。走査を始めるたびに 0 へ戻す）。
-pub static SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// 読めずに飛ばしたフォルダ・項目の数（直近の走査の分）。
-pub static SCAN_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 1 回の走査の数と中止の合図（走査ごとに作る。いくつかのタブが同時に走査しても混ざらない）。
+#[derive(Default)]
+pub struct ScanCtl {
+    /// 見つけた項目の数（読込中の表示と、項目数の上限に使う）。
+    pub count: std::sync::atomic::AtomicUsize,
+    /// 読めずに飛ばしたフォルダ・項目の数。
+    pub skipped: std::sync::atomic::AtomicUsize,
+    /// 立てると、走査をやめて Err を返す（読込中のタブを閉じたとき）。
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+
+fn cancelled() -> String {
+    crate::lang::tr("走査を中止しました", "Scan cancelled").into()
+}
 
 /// フォルダを一覧にする（フォルダの ID・ディスク上の大きさつき）。
 /// Windows でドライブ全体（`C:\\`）を開いたときは、NTFS の MFT を直接読む（WizTree と同じ。管理者の権限が要る）。
 /// 読めなければ（権限が無い・NTFS でない）、ふつうの走査に戻る。
-pub fn scan_path(p: &Path) -> Result<Scan, String> {
+pub fn scan_path(p: &Path, ctl: &ScanCtl) -> Result<Scan, String> {
     #[cfg(target_os = "windows")]
     if let Some(letter) = super::ntfs::drive_root(p) {
-        use std::sync::atomic::Ordering;
-        SCAN_COUNT.store(0, Ordering::Relaxed);
-        SCAN_SKIPPED.store(0, Ordering::Relaxed);
         let t = std::time::Instant::now();
-        match super::ntfs::list_drive(letter, &SCAN_COUNT) {
+        match super::ntfs::list_drive(letter, &ctl.count) {
             Ok(v) => {
                 crate::log::info("archive", &format!("MFT {letter}: {} entries in {} ms", v.entries.len(), t.elapsed().as_millis()));
                 return Ok(v);
@@ -500,7 +519,7 @@ pub fn scan_path(p: &Path) -> Result<Scan, String> {
             Err(e) => crate::log::info("archive", &format!("MFT {letter}: not used ({}), scanning folders", e.replace('\n', " / "))),
         }
     }
-    scan_dir(p, true)
+    scan_dir_with(p, true, ctl)
 }
 
 /// フォルダの走査の結果。
@@ -521,9 +540,14 @@ pub fn list_dir(root: &Path) -> Result<Vec<Entry>, String> {
 /// WizTree も、MFT を使えない走査ではスレッドを増やして速くしている）。結果は並べ替えるので、順序は 1 本で読んだときと同じ。
 /// HDD（シークのあるディスク）では 1 本・低い優先度で読む（何本も同時に読むと、ヘッドが行き来して遅くうるさい）。
 /// ドライブ全体（`C:\`）のように、権限の無いフォルダ・UTF-8 にできない名前が混ざっていても止めず、
-/// それらは飛ばして数える（`SCAN_SKIPPED`）。読めないのが根のフォルダそのものなら失敗にする。
+/// それらは飛ばして数える（`ScanCtl::skipped`）。読めないのが根のフォルダそのものなら失敗にする。
 /// `on_disk` なら、ファイルの `packed` にディスク上の大きさを入れる（一覧の「ディスク上」の列）。
 pub fn scan_dir(root: &Path, on_disk: bool) -> Result<Scan, String> {
+    scan_dir_with(root, on_disk, &ScanCtl::default())
+}
+
+/// `scan_dir` の、数と中止の合図を外から渡す形。
+pub fn scan_dir_with(root: &Path, on_disk: bool, ctl: &ScanCtl) -> Result<Scan, String> {
     use super::fastscan;
     use std::sync::atomic::Ordering;
     use std::sync::{Condvar, Mutex};
@@ -538,10 +562,7 @@ pub fn scan_dir(root: &Path, on_disk: bool) -> Result<Scan, String> {
     std::fs::read_dir(root).map_err(|e| format!("{}\n{e}", root.display()))?;
     let q = Mutex::new(Queue { jobs: vec![(root.to_path_buf(), String::new())], active: 0, error: None });
     let cv = Condvar::new();
-    let count = &SCAN_COUNT;
-    let skipped = &SCAN_SKIPPED;
-    count.store(0, Ordering::Relaxed);
-    skipped.store(0, Ordering::Relaxed);
+    let (count, skipped) = (&ctl.count, &ctl.skipped);
     let spinning = fastscan::seek_penalty(root) == Some(true);
     // SSD・ネットワークは、待ちを重ねるためコア数より多めに。HDD は 1 本
     let threads = if spinning { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get() * 2).clamp(4, 16) };
@@ -549,6 +570,9 @@ pub fn scan_dir(root: &Path, on_disk: bool) -> Result<Scan, String> {
 
     // 1 つのフォルダを読む。読んだ項目は `out` へ、中のフォルダは `subs` へ、フォルダの ID は `ids` へ
     let scan = |dir: &Path, prefix: &str, out: &mut Vec<Entry>, ids: &mut Vec<(String, u64)>, subs: &mut Vec<(PathBuf, String)>| -> Result<(), String> {
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let mut items = Vec::new();
         match fastscan::list_one(dir, &mut items) {
             Ok(n) => {
@@ -645,6 +669,7 @@ struct Eocd {
     comment: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct Cd {
     /// 目録の 1 件分（固定部 46 バイト + 名前 + extra + コメント）が bytes のどこにあるか。
     start: usize,
@@ -762,6 +787,42 @@ pub fn list_zip(bytes: &[u8]) -> Result<Vec<Entry>, String> {
 
 /// ファイルの末尾と目録だけを読んで一覧にする（大きな zip でも全体は読まない）。
 pub fn list_zip_file(path: &Path) -> Result<Vec<Entry>, String> {
+    let (_, cd, cds, _) = zip_cd_of_file(path)?;
+    Ok(entries_of(&cd, &cds))
+}
+
+/// zip のファイルから、名前が `name` の項目 1 つだけを読む（目録とその項目の所だけを読み、全体は読まない）。
+pub fn read_entry_file(path: &Path, name: &str, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let ctx = |e: std::io::Error| format!("{}\n{e}", path.display());
+    let (mut f, cd, cds, len) = zip_cd_of_file(path)?;
+    let c = cds
+        .iter()
+        .find(|c| decode_name(&cd[c.start + 46..c.start + 46 + c.name_len], c.flags) == name)
+        .ok_or_else(|| if crate::lang::is_en() { format!("No {name} in the zip") } else { format!("zip の中に {name} がありません") })?;
+    let broken = || -> String { crate::lang::tr("zip が壊れています（項目がはみ出しています）", "Broken zip (entry overruns)").into() };
+    // 項目の頭（30 バイト）を読み、名前と拡張の長さから中身の位置を出す
+    if (c.lh_off as u64).saturating_add(30) > len {
+        return Err(broken());
+    }
+    let mut lh = [0u8; 30];
+    f.seek(SeekFrom::Start(c.lh_off as u64)).map_err(ctx)?;
+    f.read_exact(&mut lh).map_err(ctx)?;
+    let head = 30 + u16le(&lh, 26) as u64 + u16le(&lh, 28) as u64;
+    let end = (c.lh_off as u64).checked_add(head).and_then(|s| s.checked_add(c.csize));
+    if end.is_none_or(|e| e > len) || c.csize > max as u64 * 2 + (1 << 20) {
+        return Err(broken());
+    }
+    // 頭と中身だけを並べたバイト列にして、全体を読んだ時と同じ取り出し方を使う（項目の位置は 0 にずらす）
+    let mut part = lh.to_vec();
+    part.resize(head as usize + c.csize as usize, 0);
+    f.read_exact(&mut part[30..]).map_err(ctx)?;
+    let moved = Cd { lh_off: 0, ..c.clone() };
+    extract(&part, &cd, &moved, name, max)
+}
+
+/// zip のファイルの目録を読む。(開いたファイル, 目録のバイト列, 目録の項目, ファイルの長さ)。
+fn zip_cd_of_file(path: &Path) -> Result<(std::fs::File, Vec<u8>, Vec<Cd>, u64), String> {
     use std::io::{Read, Seek, SeekFrom};
     let ctx = |e: std::io::Error| format!("{}\n{e}", path.display());
     let mut f = std::fs::File::open(path).map_err(ctx)?;
@@ -778,13 +839,14 @@ pub fn list_zip_file(path: &Path) -> Result<Vec<Entry>, String> {
     f.seek(SeekFrom::Start(e.cd_off as u64)).map_err(ctx)?;
     f.read_exact(&mut cd).map_err(ctx)?;
     let cds = read_cd(&cd, &e)?;
-    Ok(entries_of(&cd, &cds))
+    Ok((f, cd, cds, len))
 }
 
 /// フォルダなら中を、tar 系ならその一覧を、そうでなければ zip の目録を一覧にする。
 pub fn list_path(p: &Path) -> Result<Vec<Entry>, String> {
     if p.is_dir() {
-        Ok(scan_path(p)?.entries)    } else if let Some(k) = tarlist::kind_of(p) {
+        Ok(scan_path(p, &ScanCtl::default())?.entries)
+    } else if let Some(k) = tarlist::kind_of(p) {
         tarlist::list_file(p, k)
     } else if let Some(k) = image_kind(p) {
         match k {
@@ -813,6 +875,34 @@ pub fn read_entry(bytes: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Strin
         .find(|c| decode_name(&cd[c.start + 46..c.start + 46 + c.name_len], c.flags) == name)
         .ok_or_else(|| if crate::lang::is_en() { format!("No {name} in the zip") } else { format!("zip の中に {name} がありません") })?;
     extract(bytes, cd, c, name, max)
+}
+
+/// 目録を 1 度だけ読んで名前で引けるようにした zip（同じ zip から何百もの項目を読むとき。
+/// `read_entry` は呼ぶたびに目録を読み直して名前を順に比べる）。
+pub struct ZipIndex<'a> {
+    bytes: &'a [u8],
+    cd: &'a [u8],
+    cds: Vec<Cd>,
+    by_name: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> ZipIndex<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<ZipIndex<'a>, String> {
+        let e = find_eocd(bytes, 0)?;
+        let cd = cd_slice(bytes, &e)?;
+        let cds = read_cd(cd, &e)?;
+        let mut by_name = std::collections::HashMap::with_capacity(cds.len());
+        for (i, c) in cds.iter().enumerate() {
+            by_name.entry(decode_name(&cd[c.start + 46..c.start + 46 + c.name_len], c.flags)).or_insert(i); // 同じ名前は最初の物（read_entry と同じ）
+        }
+        Ok(ZipIndex { bytes, cd, cds, by_name })
+    }
+
+    /// `read_entry` と同じ。
+    pub fn read(&self, name: &str, max: usize) -> Result<Vec<u8>, String> {
+        let i = *self.by_name.get(name).ok_or_else(|| if crate::lang::is_en() { format!("No {name} in the zip") } else { format!("zip の中に {name} がありません") })?;
+        extract(self.bytes, self.cd, &self.cds[i], name, max)
+    }
 }
 
 /// 目録の 1 件 `c`（名前は `name`）の中身を取り出す。
@@ -1120,6 +1210,10 @@ pub fn rename_zip(bytes: &[u8], new: &[String]) -> Result<Vec<u8>, String> {
             return Err(crate::lang::tr("対応していない zip です（先頭に余分なデータがあります）", "Unsupported zip (extra data at the start)").into());
         }
     }
+    // 位置は書かれた値なので、どれも中央ディレクトリより前にあるか確かめる（後ろを指すと範囲外を読んで落ちる）
+    if order.last().is_some_and(|&l| cds[l].lh_off.checked_add(30).is_none_or(|x| x > e.cd_off) || e.cd_off > bytes.len()) {
+        return Err(crate::lang::tr("zip が壊れています（ローカルヘッダーの位置が範囲外です）", "Broken zip (local header offset out of range)").into());
+    }
     let mut span_end = vec![0usize; cds.len()];
     for (k, &i) in order.iter().enumerate() {
         span_end[i] = order.get(k + 1).map_or(e.cd_off, |&j| cds[j].lh_off);
@@ -1214,22 +1308,48 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// `to` にある物が `from` そのもの（大文字小文字だけ違う名前で、大文字小文字を区別しないファイルシステムが同じ物を返す）か。
+/// 大文字小文字だけの改名で「すでに存在します」にしないため。区別するファイルシステムで別のファイルなら false。
+fn same_entry_other_case(root: &Path, from: &str, to: &str) -> bool {
+    if from == to || from.to_lowercase() != to.to_lowercase() {
+        return false;
+    }
+    let (a, b) = (std::fs::symlink_metadata(rel_path(root, from)), std::fs::symlink_metadata(rel_path(root, to)));
+    let (Ok(a), Ok(b)) = (a, b) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: 標準ライブラリでは同一性を比べられない。NTFS は普通は区別しないので、大きさと種類で確かめる
+        a.len() == b.len() && a.is_dir() == b.is_dir() && a.modified().ok() == b.modified().ok()
+    }
+}
+
 /// 一覧の名前変更をフォルダに適用する。変えたファイルの数を返す。
 /// 途中で失敗したら、動かしたファイルを元に戻す（作ったフォルダは残ることがある）。
 pub fn rename_dir(root: &Path, old: &[Entry], new: &[String]) -> Result<usize, String> {
     check_new_paths(old, new)?;
-    let moving: Vec<(usize, &str, &str)> = old
+    let all_moving: Vec<(usize, &str, &str)> = old
         .iter()
         .zip(new)
         .enumerate()
         .filter(|(_, (o, n))| !o.is_dir && o.path != **n)
         .map(|(i, (o, n))| (i, o.path.as_str(), n.as_str()))
         .collect();
+    // 中身ごと同じ形で名前が変わるだけのフォルダは、fs::rename で丸ごと動かす。1 つずつ動かすと、一覧に無い物
+    // （走査で飛ばしたリンクや読めない物、走査の後にできた物）が元の場所に残り、フォルダが二つに分かれる
+    let whole = whole_dir_moves(root, old, new);
+    let in_whole = |p: &str| whole.iter().any(|(od, _)| p.starts_with(od.as_str()));
+    let whole_files = all_moving.iter().filter(|m| in_whole(m.1)).count();
+    let moving: Vec<(usize, &str, &str)> = all_moving.iter().copied().filter(|m| !in_whole(m.1)).collect();
     let old_files: HashSet<&str> = moving.iter().map(|m| m.1).collect();
 
     // 事前の検査: 行き先が既にある・リンクの中へ入る、は全部ここで止める
-    for &(_, _, to) in &moving {
-        if exists(&rel_path(root, to)) && !old_files.contains(to) {
+    for &(_, from, to) in &moving {
+        if exists(&rel_path(root, to)) && !old_files.contains(to) && !same_entry_other_case(root, from, to) {
             return Err(if crate::lang::is_en() { format!("Already exists: {to}") } else { format!("すでに存在します: {to}") });
         }
     }
@@ -1251,9 +1371,28 @@ pub fn rename_dir(root: &Path, old: &[Entry], new: &[String]) -> Result<usize, S
         }
     }
 
+    // 0) 丸ごと動かすフォルダ（行き先は無く、ほかの移動と重ならないことを確かめてある）
+    let mut moved_dirs: Vec<(PathBuf, PathBuf)> = Vec::new(); // (今の場所, 元の場所)
+    for (od, nd) in &whole {
+        let (src, dst) = (rel_path(root, od), rel_path(root, nd));
+        let step = dst.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::rename(&src, &dst));
+        if let Err(e) = step {
+            for (now, orig) in moved_dirs.iter().rev() {
+                let _ = std::fs::rename(now, orig);
+            }
+            return Err(if crate::lang::is_en() { format!("Could not rename (moved items were put back)\n{od}: {e}") } else { format!("名前を変更できませんでした（動かしたものは元に戻しました）\n{od}: {e}") });
+        }
+        moved_dirs.push((dst, src));
+    }
+
     // 1) 一時の置き場へ全部動かす（入れ替えのような衝突を避ける） 2) 行き先へ動かす
     let tmp = root.join(format!(".neonote_rename_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::create_dir_all(&tmp) {
+        for (now, orig) in moved_dirs.iter().rev() {
+            let _ = std::fs::rename(now, orig);
+        }
+        return Err(e.to_string());
+    }
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new(); // (今の場所, 元の場所)
     let mut fail: Option<String> = None;
     for &(i, from, _) in &moving {
@@ -1284,6 +1423,9 @@ pub fn rename_dir(root: &Path, old: &[Entry], new: &[String]) -> Result<usize, S
             let _ = std::fs::rename(now, orig);
         }
         let _ = std::fs::remove_dir(&tmp);
+        for (now, orig) in moved_dirs.iter().rev() {
+            let _ = std::fs::rename(now, orig);
+        }
         return Err(if crate::lang::is_en() { format!("Could not rename (moved items were put back)\n{msg}") } else { format!("名前を変更できませんでした（動かしたものは元に戻しました）\n{msg}") });
     }
     let _ = std::fs::remove_dir(&tmp);
@@ -1300,7 +1442,39 @@ pub fn rename_dir(root: &Path, old: &[Entry], new: &[String]) -> Result<usize, S
     for d in dirs {
         let _ = std::fs::remove_dir(rel_path(root, d)); // 空でなければ失敗する。それでよい
     }
-    Ok(moving.len())
+    Ok(moving.len() + whole_files)
+}
+
+/// 丸ごと動かせるフォルダ（元の名前, 新しい名前。どちらも末尾は '/'）。外側の物だけ。
+/// 中の項目がすべて同じ前置きの付け替えで、行き先がまだ無く、ほかの移動の元や行き先と重ならない物に限る。
+fn whole_dir_moves(root: &Path, old: &[Entry], new: &[String]) -> Vec<(String, String)> {
+    let mut cands: Vec<(String, String)> = Vec::new();
+    for (o, n) in old.iter().zip(new) {
+        if !o.is_dir || o.path == *n || !o.path.ends_with('/') || !n.ends_with('/') {
+            continue;
+        }
+        let (od, nd) = (o.path.as_str(), n.as_str());
+        // 大文字小文字だけの改名（dir/ → Dir/）は、区別しないファイルシステムでは行き先が「ある」ように見えるが、丸ごと動かせる
+        let case_only = same_entry_other_case(root, od.trim_end_matches('/'), nd.trim_end_matches('/'));
+        if (!case_only && (nd.starts_with(od) || od.starts_with(nd))) || (exists(&rel_path(root, nd)) && !case_only) {
+            continue;
+        }
+        let follows = old.iter().zip(new).all(|(e, m)| !e.path.starts_with(od) || m.strip_prefix(nd) == Some(&e.path[od.len()..]));
+        // ほかの項目が、このフォルダの元や行き先の中へ入ってこない
+        let alone = old.iter().zip(new).all(|(e, m)| e.path.starts_with(od) || (!m.starts_with(od) && !m.starts_with(nd)));
+        if follows && alone {
+            cands.push((od.to_string(), nd.to_string()));
+        }
+    }
+    cands.sort_by_key(|(od, _)| od.len());
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (od, nd) in cands {
+        if out.iter().any(|(o, n)| od.starts_with(o.as_str()) || nd.starts_with(n.as_str()) || n.starts_with(nd.as_str())) {
+            continue;
+        }
+        out.push((od, nd));
+    }
+    out
 }
 
 // ------------------------------------------------------------------ 階層の表示
@@ -1568,6 +1742,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_zip_with_offset_past_central_directory_is_an_error() {
+        // 目録の位置（lh_off）が中央ディレクトリより後ろを指す zip は、名前の変更で落ちずにエラーになる
+        let z = zip_with_offset_past_cd();
+        assert!(rename_zip(&z, &["a".to_string(), "c".to_string()]).is_err());
+    }
+
+    fn zip_with_offset_past_cd() -> Vec<u8> {
+        // 2 件の無圧縮 zip を作り、2 件目の目録の lh_off を大きくする
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in [(&b"a"[..], &b"x"[..]), (&b"b"[..], &b"y"[..])] {
+            let off = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            let off = if name == b"b" { 0x7FFF_0000 } else { off };
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let start = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0]);
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
     fn zip_with_another_extension_is_found_by_its_content() {
         let dir = std::env::temp_dir().join(format!("neonote_zipmagic_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1637,6 +1854,47 @@ mod tests {
         out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
         out.extend_from_slice(comment);
         out
+    }
+
+    #[test]
+    fn zip_index_reads_like_read_entry() {
+        let z = sample();
+        let idx = ZipIndex::new(&z).unwrap();
+        for name in ["docs/a.txt", "b.txt", "日本語/メモ.txt", "nope"] {
+            assert_eq!(idx.read(name, 100).ok(), read_entry(&z, name, 100).ok(), "{name}");
+        }
+        assert!(idx.read("docs/a.txt", 1).is_err()); // 上限も同じ
+    }
+
+    #[test]
+    fn read_entry_file_reads_one_entry_like_read_entry() {
+        let mut z = sample();
+        // deflate の項目も足す（目録の位置はずらさずに作り直す）
+        let packed = crate::neo::deflate::deflate(b"packed text packed text");
+        let mut zip2 = make_zip(&[(b"p.txt", 0, &packed)], b"");
+        // method を 8 に、展開後の大きさを直す（局所の頭: 8、目録: 10・24）
+        zip2[8] = 8;
+        let cd = zip2.len() - 22 - 46 - 5;
+        zip2[cd + 10] = 8;
+        zip2[cd + 24..cd + 28].copy_from_slice(&23u32.to_le_bytes());
+        let d = std::env::temp_dir().join(format!("neonote-zipfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.zip"), d.join("b.zip"));
+        std::fs::write(&a, &z).unwrap();
+        std::fs::write(&b, &zip2).unwrap();
+        assert_eq!(read_entry_file(&a, "docs/a.txt", 100).unwrap(), b"hello");
+        assert_eq!(read_entry_file(&a, "日本語/メモ.txt", 100).unwrap(), b"x");
+        assert!(read_entry_file(&a, "nope", 100).is_err());
+        assert_eq!(read_entry_file(&b, "p.txt", 100).unwrap(), b"packed text packed text");
+        assert!(read_entry_file(&b, "p.txt", 5).is_err());
+        // 項目の位置がファイルの外: panic せずエラー
+        let eocd = z.len() - 22 - 3;
+        let lh = u32::from_le_bytes(z[eocd + 16..eocd + 20].try_into().unwrap()) as usize + 42; // 目録の 1 件目（docs/）
+        z[lh..lh + 4].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        std::fs::write(&a, &z).unwrap();
+        assert!(read_entry_file(&a, "docs/", 100).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn sample() -> Vec<u8> {
@@ -1775,6 +2033,23 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_folder_takes_files_missing_from_the_list_too() {
+        let r = tmpdir("whole");
+        fs::create_dir_all(r.join("d/in")).unwrap();
+        fs::write(r.join("d/in/f.txt"), "F").unwrap();
+        let old = list_dir(&r).unwrap();
+        // 一覧を取った後にできたファイル（一覧には無い）
+        fs::write(r.join("d/late.txt"), "L").unwrap();
+        let text = to_edit_text(&old).replacen("d/\n", "e/\n", 1);
+        let new = parse_edit_text(&text, &old).unwrap();
+        assert_eq!(rename_dir(&r, &old, &new).unwrap(), 1);
+        assert!(!r.join("d").exists());
+        assert_eq!(fs::read_to_string(r.join("e/late.txt")).unwrap(), "L");
+        assert_eq!(fs::read_to_string(r.join("e/in/f.txt")).unwrap(), "F");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
     fn edit_text_roundtrip_and_errors() {
         let old = vec![e("d/"), e("d/a.txt")];
         assert_eq!(to_edit_text(&old), "d/\nd/a.txt\n");
@@ -1832,6 +2107,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn case_only_rename_goes_through_when_both_names_are_the_same_file() {
+        // 大文字小文字を区別しないファイルシステムの代わりに、ハードリンクで「2 つの名前が同じ物」を作る
+        let r = tmpdir("caseonly");
+        fs::write(r.join("a.txt"), "A").unwrap();
+        fs::hard_link(r.join("a.txt"), r.join("A.txt")).unwrap();
+        assert_eq!(rename_dir(&r, &[e("a.txt")], &["A.txt".to_string()]).unwrap(), 1);
+        assert!(!r.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(r.join("A.txt")).unwrap(), "A");
+        // 区別するファイルシステムで別のファイルなら、上書きしない
+        fs::write(r.join("b.txt"), "b").unwrap();
+        fs::write(r.join("B.txt"), "B").unwrap();
+        assert!(rename_dir(&r, &[e("b.txt")], &["B.txt".to_string()]).unwrap_err().contains("すでに存在"));
+        assert_eq!(fs::read_to_string(r.join("B.txt")).unwrap(), "B");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_scan_counts_on_its_own_and_can_be_cancelled() {
+        let dir = std::env::temp_dir().join(format!("neonote_scanctl_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
+        let (one, two) = (ScanCtl::default(), ScanCtl::default());
+        assert_eq!(scan_dir_with(&dir, false, &one).unwrap().entries.len(), 3);
+        assert_eq!(scan_dir_with(&dir, false, &two).unwrap().entries.len(), 3);
+        assert_eq!(one.count.load(std::sync::atomic::Ordering::Relaxed), 3); // 別の走査の数が混ざらない
+        let stop = ScanCtl::default();
+        stop.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(scan_dir_with(&dir, false, &stop).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)] // Windows ではシンボリックリンクの作成に管理者権限が要るので Unix だけで確かめる
     #[test]
     fn symlinks_are_skipped_and_not_entered() {
         let r = tmpdir("link");

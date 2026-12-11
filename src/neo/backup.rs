@@ -20,12 +20,17 @@ pub fn configure(dir: Option<&Path>, enabled: bool) {
 }
 
 /// `target` の控えの置き場所（同じ名前の別のフォルダのファイルとぶつからないよう、フルパスの印を付ける）。
+/// 印は FNV-1a の 64 ビット全部。標準の `DefaultHasher` は Rust の版で値が変わりうるので使わない
+/// （変わると、同じファイルの控えが別の名前で増えていく）。大文字小文字を区別しない OS では小文字にそろえる。
 pub fn path_for(backup_dir: &Path, target: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    target.to_string_lossy().to_lowercase().hash(&mut h);
+    let full = target.to_string_lossy();
+    let full = if cfg!(any(windows, target_os = "macos")) { full.to_lowercase() } else { full.into_owned() };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in full.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    backup_dir.join(format!("{name}~{:08x}", h.finish() as u32))
+    backup_dir.join(format!("{name}~{h:016x}"))
 }
 
 /// 上書きの直前に呼ぶ。控えに失敗しても保存は止めない（控えは安心のためで、保存の条件ではない）。控えた場所を返す。
@@ -74,5 +79,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&pa).unwrap(), "a2"); // 1 世代だけ（上書き）
         assert!(copy_to(&bak, &root.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_mark_is_stable_and_full_width() {
+        // FNV-1a 64 の既知の値（"a" → af63dc4c8601ec8c）。版が変わっても同じ名前になる。
+        let p = path_for(Path::new("bak"), Path::new("a"));
+        assert_eq!(p, Path::new("bak").join("a~af63dc4c8601ec8c"));
     }
 }

@@ -10,7 +10,7 @@ use crate::neo::archive::{Entry, MAX_ENTRIES};
 use crate::neo::inflate::inflate;
 use std::path::Path;
 
-/// 読むファイルの大きさの上限（丸ごとメモリに載せるため）。
+/// gzip のファイルの大きさの上限（丸ごとメモリに載せるため。tar はヘッダーだけを読むので上限なし）。
 pub const MAX_FILE: u64 = 256 << 20;
 /// gzip を展開した後の大きさの上限。
 pub const MAX_OUT: usize = 256 << 20;
@@ -91,10 +91,12 @@ fn parse_pax(d: &[u8]) -> (Option<Vec<u8>>, Option<u64>) {
     while i < d.len() {
         let Some(sp) = d[i..].iter().position(|&c| c == b' ') else { break };
         let Some(len) = std::str::from_utf8(&d[i..i + sp]).ok().and_then(|s| s.parse::<usize>().ok()) else { break };
-        if len < sp + 1 || i + len > d.len() {
+        // 長さは書かれた値なので、足し算があふれないように確かめる（あふれると範囲の確認を抜けて落ちる）
+        let Some(end) = i.checked_add(len) else { break };
+        if len < sp + 1 || end > d.len() {
             break;
         }
-        let rec = &d[i + sp + 1..i + len];
+        let rec = &d[i + sp + 1..end];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(eq) = rec.iter().position(|&c| c == b'=') {
             let (k, v) = (&rec[..eq], &rec[eq + 1..]);
@@ -136,17 +138,28 @@ fn clean(name: &str, dir: bool) -> Option<(String, bool)> {
 /// tar（ファイル全体のバイト列）の項目を一覧にする。
 pub fn list_tar(b: &[u8]) -> Result<Vec<Entry>, String> {
     let cut: &str = crate::lang::tr("tar が途中で切れています", "tar is truncated");
-    if b.is_empty() {
+    walk_tar(b.len() as u64, &mut |off, n| {
+        let off = usize::try_from(off).map_err(|_| cut.to_string())?;
+        b.get(off..off.saturating_add(n)).map(<[u8]>::to_vec).ok_or_else(|| cut.to_string())
+    })
+}
+
+/// tar のヘッダーを順に辿る。`read(位置, 長さ)` で、ヘッダー（512 バイト）と、長い名前・PAX の本文だけを読む
+/// （ファイルの本文は読まずに飛ばすので、ディスク上の tar は大きさによらず目録の分しか読まない）。
+fn walk_tar(total: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>) -> Result<Vec<Entry>, String> {
+    let cut: &str = crate::lang::tr("tar が途中で切れています", "tar is truncated");
+    if total == 0 {
         return Err(crate::lang::tr("空のファイルです", "Empty file").into());
     }
     let mut out: Vec<Entry> = Vec::new();
-    let mut p = 0usize;
+    let mut p = 0u64;
     let mut long_name: Option<Vec<u8>> = None; // GNU の `L`
     let mut pax_path: Option<Vec<u8>> = None;
     let mut pax_size: Option<u64> = None;
     let mut seen = false;
-    while p + 512 <= b.len() {
-        let h = &b[p..p + 512];
+    while p + 512 <= total {
+        let h = read(p, 512)?;
+        let h = &h[..];
         if h.iter().all(|&c| c == 0) {
             break; // 終端
         }
@@ -166,20 +179,19 @@ pub fn list_tar(b: &[u8]) -> Result<Vec<Entry>, String> {
         // リンク・フォルダ・デバイス・FIFO は本文を持たない（大きさ欄は当てにしない）
         let data_len = if matches!(typ, b'1'..=b'6') { 0 } else { size };
         let data_start = p + 512;
-        let end = (data_start as u64).checked_add(data_len).ok_or(cut)?;
-        if end > b.len() as u64 {
+        let end = data_start.checked_add(data_len).ok_or(cut)?;
+        if end > total {
             return Err(cut.into());
         }
-        let data = &b[data_start..end as usize];
         match typ {
             b'L' => {
-                if data.len() <= 64 << 10 {
-                    long_name = Some(field(data).to_vec());
+                if data_len <= 64 << 10 {
+                    long_name = Some(field(&read(data_start, data_len as usize)?).to_vec());
                 }
             }
             b'x' => {
-                if data.len() <= 1 << 20 {
-                    let (pp, ps) = parse_pax(data);
+                if data_len <= 1 << 20 {
+                    let (pp, ps) = parse_pax(&read(data_start, data_len as usize)?);
                     if pp.is_some() {
                         pax_path = pp;
                     }
@@ -221,7 +233,7 @@ pub fn list_tar(b: &[u8]) -> Result<Vec<Entry>, String> {
             pax_path = None;
             pax_size = None;
         }
-        p = data_start + (data_len as usize).div_ceil(512) * 512;
+        p = data_start.checked_add(data_len.div_ceil(512) * 512).ok_or(cut)?;
     }
     Ok(out)
 }
@@ -283,6 +295,16 @@ pub fn list_gz(b: &[u8], fallback: &str) -> Result<Vec<Entry>, String> {
 pub fn list_file(path: &Path, kind: Kind) -> Result<Vec<Entry>, String> {
     let ctx = |e: std::io::Error| format!("{}\n{e}", path.display());
     let len = std::fs::metadata(path).map_err(ctx)?.len();
+    if kind == Kind::Tar {
+        // 本文は飛ばして、ヘッダーだけを読む（大きな tar でも丸ごとは読まない）
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).map_err(ctx)?;
+        return walk_tar(len, &mut |off, n| {
+            let mut v = vec![0u8; n];
+            f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut v)).map_err(ctx)?;
+            Ok(v)
+        });
+    }
     if len > MAX_FILE {
         return Err(if crate::lang::is_en() { format!("Too large (up to {} MiB)", MAX_FILE >> 20) } else { format!("大きすぎます（{} MiB まで）", MAX_FILE >> 20) });
     }
@@ -299,6 +321,15 @@ pub fn list_file(path: &Path, kind: Kind) -> Result<Vec<Entry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pax_length_overflow_is_ignored() {
+        // 長さ + 位置があふれる値でも落ちない（読めた所まで使う）
+        let d = b"9 a=b\n18446744073709551610 x=y\n";
+        assert_eq!(parse_pax(d), (None, None));
+        let d = b"12 path=abc\n18446744073709551615 size=1\n";
+        assert_eq!(parse_pax(d).0.as_deref(), Some(&b"abc"[..]));
+    }
 
     fn fix(h: &mut [u8]) {
         h[148..156].fill(b' ');
@@ -489,6 +520,19 @@ mod tests {
         assert_eq!(list_file(&p2, Kind::Gz).unwrap(), vec![e("a.txt", false, 2)]);
         assert_eq!(list_file(&p3, Kind::Gz).unwrap()[0].path, "b.txt"); // 拡張子を外した名前
         assert!(list_file(&dir.join("none.tar"), Kind::Tar).is_err());
+        // 上限より大きな tar も、本文を飛ばしてヘッダーだけ読む（本文は疎なファイルの穴）
+        let big = MAX_FILE + (1 << 20);
+        let t = hdr("big.bin", big, b'0'); // big は 512 の倍数
+        let p4 = dir.join("big.tar");
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&p4).unwrap();
+            f.write_all(&t[..512]).unwrap();
+            f.seek(SeekFrom::Start(512 + big)).unwrap();
+            f.write_all(&hdr("after.txt", 0, b'0')).unwrap();
+            f.set_len(512 + big + 512 + 1024).unwrap();
+        }
+        assert_eq!(list_file(&p4, Kind::Tar).unwrap(), vec![e("big.bin", false, big), e("after.txt", false, 0)]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -22,8 +22,10 @@ impl Entry {
     }
 }
 
+/// .mcc（リージョンに収まらない大きなチャンクを外に出したファイル）は、場所の表の無い 1 つのチャンクなので、
+/// リージョンではなく NBT として開く（nbt::is_nbt_path）。
 pub fn is_region_path(p: &std::path::Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mca") || e.eq_ignore_ascii_case("mcc") || e.eq_ignore_ascii_case("mcr"))
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mca") || e.eq_ignore_ascii_case("mcr"))
 }
 
 fn be_u32(b: &[u8], at: usize) -> u32 {
@@ -90,8 +92,11 @@ pub fn replace_chunk(b: &[u8], index: usize, c: Compression, raw: &[u8], now: u3
             continue;
         }
         let start = e.sector * SECTOR;
+        // 読めないチャンクを黙って飛ばすと、そのチャンクが保存で消える。壊れたチャンクがあれば保存しない
         let len = b.get(start..start + 4).map(|_| be_u32(b, start) as usize).unwrap_or(0);
-        let Some(bytes) = b.get(start..start + 4 + len) else { continue };
+        let Some(bytes) = start.checked_add(4 + len).and_then(|end| b.get(start..end)).filter(|_| len > 0) else {
+            return Err(format!("{} {},{}", crate::lang::tr("壊れていて読めないチャンクがあるため保存しません（保存するとそのチャンクが消えます）:", "A chunk is broken and unreadable, so the region file is not saved (saving would lose it):"), e.x, e.z));
+        };
         chunks.push((e.index(), bytes.to_vec(), e.timestamp));
     }
     let packed = nbt::pack(c, raw);
@@ -172,6 +177,25 @@ mod tests {
         assert_eq!(read_chunk(&file2, &l2[0]).unwrap().1, chunk(0));
         assert_eq!(read_chunk(&file2, &l2[2]).unwrap().1, chunk(1023));
         assert_eq!(file2.len() % SECTOR, 0);
+    }
+
+    #[test]
+    fn broken_chunk_is_not_dropped_on_save() {
+        let mut file = Vec::new();
+        file = replace_chunk(&file, 0, Compression::Zlib, &chunk(0), 10).unwrap();
+        file = replace_chunk(&file, 1, Compression::Zlib, &chunk(1), 10).unwrap();
+        // チャンク 1 の長さを、ファイルの外まで届く値に壊す
+        let e = list(&file).unwrap().into_iter().find(|e| e.index() == 1).unwrap();
+        let start = e.sector * SECTOR;
+        file[start..start + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(replace_chunk(&file, 0, Compression::Zlib, &chunk(5), 20).is_err());
+    }
+
+    #[test]
+    fn mcc_is_opened_as_nbt_not_region() {
+        let p = std::path::Path::new("c.0.0.mcc");
+        assert!(!is_region_path(p));
+        assert!(nbt::is_nbt_path(p));
     }
 
     #[test]

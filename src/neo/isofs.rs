@@ -179,14 +179,19 @@ impl<R: Read + Seek> Iso<R> {
             return Ok(()); // 深すぎる・同じディレクトリへ戻る（壊れたイメージ）
         }
         for rec in self.read_dir(dir)? {
+            // 上限で黙って止めると、一覧が全部に見えてしまう（ほかの形式と同じくエラーにする）
             if out.len() >= MAX_ENTRIES {
-                return Ok(());
+                return Err(if crate::lang::is_en() { format!("Too many entries (up to {MAX_ENTRIES})") } else { format!("項目が多すぎます（{MAX_ENTRIES} 件まで）") });
             }
             let path = format!("{prefix}{}{}", rec.name, if rec.is_dir { "/" } else { "" });
             out.push(Entry { path: path.clone(), is_dir: rec.is_dir, size: if rec.is_dir { 0 } else { rec.size() }, packed: None });
             if rec.is_dir {
-                // 読めないディレクトリは飛ばす（ほかの部分は見せる）
-                let _ = self.walk(rec.extents[0], &path, depth + 1, seen, out, visit);
+                // 読めないディレクトリは飛ばす（ほかの部分は見せる）。上限に達したことだけは伝える
+                if let Err(e) = self.walk(rec.extents[0], &path, depth + 1, seen, out, visit) {
+                    if out.len() >= MAX_ENTRIES {
+                        return Err(e);
+                    }
+                }
             } else {
                 visit(&path, &rec);
             }
@@ -316,8 +321,16 @@ pub fn list_file(p: &Path) -> Result<Vec<Entry>, String> {
 
 /// イメージの中の、大きさが `max_each` 以下のファイルを 1 つずつ読んで `f(パス, 中身)` に渡す（`f` が false を返したら止める）。
 pub fn each_file(p: &Path, max_each: u64, mut f: impl FnMut(&str, Vec<u8>) -> bool) -> Result<(), String> {
-    if is_udf(p) && super::udffs::each_file(file(p)?, max_each, &mut f).is_ok() {
-        return Ok(());
+    if is_udf(p) {
+        // UDF が途中で失敗したとき、すでに渡したファイルを ISO 9660 の側でもう一度渡さない（結果が二重になる）
+        let mut given = 0usize;
+        let r = super::udffs::each_file(file(p)?, max_each, &mut |path: &str, data: Vec<u8>| {
+            given += 1;
+            f(path, data)
+        });
+        if r.is_ok() || given > 0 {
+            return r;
+        }
     }
     let mut iso = open_file(p)?;
     let mut files: Vec<(String, Rec)> = Vec::new();

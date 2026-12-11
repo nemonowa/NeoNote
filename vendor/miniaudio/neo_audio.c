@@ -25,6 +25,7 @@ typedef struct neo_audio {
     ma_spinlock lock;      /* played / done を、コールバックと UI スレッドで受け渡す */
     ma_uint64 played;      /* 鳴らしたフレーム数 */
     int done;              /* 最後まで読み終えた */
+    double length_sec;     /* 長さ（秒）。開いた時に 1 回だけ求める（MP3 は全フレームのデコードになるので、何度も求めない） */
 } neo_audio;
 
 static void set_err(char* err, int errlen, const char* what, ma_result r) {
@@ -57,6 +58,15 @@ static neo_audio* finish_open(neo_audio* a, ma_result r, char* err, int errlen) 
         set_err(err, errlen, "音声を読めません", r);
         free(a);
         return NULL;
+    }
+    {
+        /* デバイスを作る前（コールバックがデコーダーを触る前）に求める。求めた後は先頭へ戻す */
+        ma_uint64 frames = 0;
+        ma_uint32 rate = a->decoder.outputSampleRate;
+        if (ma_decoder_get_length_in_pcm_frames(&a->decoder, &frames) == MA_SUCCESS && rate != 0) {
+            a->length_sec = (double)frames / (double)rate;
+        }
+        ma_decoder_seek_to_pcm_frame(&a->decoder, 0);
     }
     cfg = ma_device_config_init(ma_device_type_playback);
     cfg.playback.format = ma_format_f32;
@@ -148,16 +158,17 @@ int neo_audio_poll(neo_audio* a, double* pos_sec) {
         ma_uint32 rate = a->decoder.outputSampleRate;
         *pos_sec = rate ? (double)played / (double)rate : 0.0;
     }
-    if (done) return 2;
+    if (done) {
+        /* 鳴らし終えたらデバイスを止める（無音を流し続けない。次の start は先頭から） */
+        neo_audio_stop(a);
+        return 2;
+    }
     return a->running ? 1 : 0;
 }
 
 /* 長さ（秒）。分からなければ 0。 */
 double neo_audio_length(neo_audio* a) {
-    ma_uint64 frames = 0;
-    ma_uint32 rate = a->decoder.outputSampleRate;
-    if (ma_decoder_get_length_in_pcm_frames(&a->decoder, &frames) != MA_SUCCESS || rate == 0) return 0.0;
-    return (double)frames / (double)rate;
+    return a->length_sec;
 }
 
 /* 位置（秒）へ動かす。コールバックと同時にデコーダーを触らないよう、鳴らしている時は止めてから動かす。成功で 0。 */

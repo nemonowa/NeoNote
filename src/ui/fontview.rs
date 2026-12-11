@@ -137,7 +137,10 @@ impl FontView {
         if !same {
             let info = std::fs::read(path).ok().and_then(|b| fontfile::info(&b));
             let font = Font::load_font(path).ok().map(|name| {
-                let f = Font::by_index(FONT_SLOT);
+                // Font::by_index は fltk-rs の名前の表（標準の 16 個 + App::load_font の 1 個）より先の番号に Helvetica を返す。
+                // それに set_font すると、アプリ全体の Helvetica がこのフォントに置き換わるので、17 番の Font を直接作る
+                // （fltk-rs 自身も i32 から Font をこうして作っている。Font は i32 1 つだけを持つ）
+                let f: Font = unsafe { std::mem::transmute::<i32, Font>(FONT_SLOT as i32) };
                 Font::set_font(f, &name);
                 f
             });

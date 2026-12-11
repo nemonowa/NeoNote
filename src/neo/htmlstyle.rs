@@ -58,9 +58,15 @@ impl Rule {
 }
 
 /// `<style>` から読んだ規則。
+/// 規則は、いちばん詳しい手がかり（id → class → タグ → 全部）ごとに番号を引けるようにしておく
+/// （要素ごとに全部の規則を調べると、規則の多いページの大きな本文で遅い）。
 #[derive(Debug, Default)]
 pub struct Css {
     rules: Vec<Rule>,
+    by_id: std::collections::HashMap<String, Vec<usize>>,
+    by_class: std::collections::HashMap<String, Vec<usize>>,
+    by_tag: std::collections::HashMap<String, Vec<usize>>,
+    any: Vec<usize>,
 }
 
 impl Css {
@@ -86,6 +92,13 @@ impl Css {
                     return;
                 }
                 if let Some((tag, class, id)) = parse_selector(sel) {
+                    let n = self.rules.len();
+                    match (&id, &class, &tag) {
+                        (Some(k), _, _) => self.by_id.entry(k.clone()).or_default().push(n),
+                        (None, Some(k), _) => self.by_class.entry(k.clone()).or_default().push(n),
+                        (None, None, Some(k)) => self.by_tag.entry(k.clone()).or_default().push(n),
+                        (None, None, None) => self.any.push(n),
+                    }
                     self.rules.push(Rule { tag, class, id, style: style.clone() });
                 }
             }
@@ -98,8 +111,22 @@ impl Css {
         let class = attrs("class").unwrap_or_default();
         let classes: Vec<&str> = class.split_ascii_whitespace().collect();
         let id = attrs("id");
-        let mut hits: Vec<(u32, usize)> =
-            self.rules.iter().enumerate().filter(|(_, r)| r.matches(tag, &classes, id.as_deref())).map(|(i, r)| (r.rank(), i)).collect();
+        let mut cand: Vec<usize> = self.any.clone();
+        let mut take = |m: &std::collections::HashMap<String, Vec<usize>>, k: &str| {
+            if let Some(v) = m.get(k) {
+                cand.extend_from_slice(v);
+            }
+        };
+        take(&self.by_tag, tag);
+        for c in &classes {
+            take(&self.by_class, c);
+        }
+        if let Some(i) = id.as_deref() {
+            take(&self.by_id, i);
+        }
+        cand.sort_unstable();
+        cand.dedup(); // 同じ class を 2 度書いた要素
+        let mut hits: Vec<(u32, usize)> = cand.into_iter().filter(|&i| self.rules[i].matches(tag, &classes, id.as_deref())).map(|i| (self.rules[i].rank(), i)).collect();
         hits.sort();
         let mut st = Style::default();
         for (_, i) in hits {
@@ -403,6 +430,22 @@ mod tests {
 
     fn attrs<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn indexed_rules_match_like_checking_every_rule() {
+        let mut css = Css::default();
+        css.add("* {color:#010101} p {color:#020202} .a {color:#030303} p.a {color:#040404} #x {color:#050505} div.b {color:#060606}");
+        let at = |class: &'static str, id: Option<&'static str>| move |k: &str| match k {
+            "class" => Some(class.to_string()),
+            "id" => id.map(str::to_string),
+            _ => None,
+        };
+        assert_eq!(css.resolve("p", &at("a a", None)).color, Some((4, 4, 4))); // 同じ class を 2 度書いても 1 度
+        assert_eq!(css.resolve("p", &at("", Some("x"))).color, Some((5, 5, 5)));
+        assert_eq!(css.resolve("span", &at("a", None)).color, Some((3, 3, 3)));
+        assert_eq!(css.resolve("span", &at("b", None)).color, Some((1, 1, 1))); // div.b は div だけ
+        assert_eq!(css.resolve("em", &at("", None)).color, Some((1, 1, 1)));
     }
 
     #[test]

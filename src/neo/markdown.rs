@@ -62,8 +62,11 @@ pub fn to_html(md: &str, c: &Colors, imgs: &Images) -> String {
     // リンクは HelpView に辿らせない（辿ると、ファイルとして読みに行って失敗する）。
     // 文字はリンクの色で出し、リンク先は出さない（GitHub と同じ見た目）。
     let mut events: Vec<Event> = Vec::new();
-    // 開いている引用ごとに、閉じる時に font も閉じるか（普通の引用は文字を薄くする）
-    let mut quotes: Vec<bool> = Vec::new();
+    // 開いている引用ごとに、(閉じる時に font も閉じるか, 引用の中の引用か)。普通の引用は文字を薄くする。
+    // 引用は表で描くので、引用の中の引用・表・コードは表にしない（HelpView は「表の中の表」が 1 ページに 2 つ以上あると固まる）
+    let mut quotes: Vec<(bool, bool)> = Vec::new();
+    // 引用の中の表を、文字（「 | 」区切りの行）で出している途中なら、その行で出したセルの数
+    let mut quoted_table: Option<usize> = None;
     // リストの入れ子の深さ。字下げした位置に width="100%" の表を置くと、HelpView は「表がはみ出す→文書を広げて組み直す→
     // 表も 100% なのでまた広がる」を繰り返して固まる。リストの中では表に割合の幅を付けない
     let mut lists = 0usize;
@@ -115,6 +118,41 @@ pub fn to_html(md: &str, c: &Colors, imgs: &Images) -> String {
                 events.push(Event::End(TagEnd::List(o)));
             }
             Event::End(TagEnd::CodeBlock) => events.push(html_ev("</pre></td></tr></table>".into())),
+            // 引用の中の表は、行ごとにセルを「 | 」でつないだ文字にする（見出しの行は太字）
+            Event::Start(Tag::Table(_)) if !quotes.is_empty() => {
+                quoted_table = Some(0);
+                events.push(html_ev("<p>".into()));
+            }
+            Event::Start(Tag::TableHead) if quoted_table.is_some() => {
+                quoted_table = Some(0);
+                events.push(html_ev("<b>".into()));
+            }
+            Event::Start(Tag::TableRow) if quoted_table.is_some() => quoted_table = Some(0),
+            Event::Start(Tag::TableCell) if quoted_table.is_some() => {
+                if quoted_table.is_some_and(|n| n > 0) {
+                    events.push(Event::Text(" | ".into()));
+                }
+                quoted_table = quoted_table.map(|n| n + 1);
+            }
+            Event::End(TagEnd::TableCell) if quoted_table.is_some() => {}
+            Event::End(TagEnd::TableHead) if quoted_table.is_some() => events.push(html_ev("</b><br>".into())),
+            Event::End(TagEnd::TableRow) if quoted_table.is_some() => events.push(html_ev("<br>".into())),
+            Event::End(TagEnd::Table) if quoted_table.is_some() => {
+                quoted_table = None;
+                events.push(html_ev("</p>".into()));
+            }
+            // 引用の中の引用は、表にせず字下げだけにする
+            Event::Start(Tag::BlockQuote(kind)) if !quotes.is_empty() => {
+                let head = match kind {
+                    Some(k) => {
+                        let (col, title) = alert(k);
+                        format!("<p><font color=\"{col}\"><b>{title}</b></font></p>")
+                    }
+                    None => String::new(),
+                };
+                quotes.push((false, true));
+                events.push(html_ev(format!("<ul>{head}")));
+            }
             // 引用: 左の帯を細い列で描く。注記（[!NOTE] など）は帯と見出しに色を付ける
             Event::Start(Tag::BlockQuote(kind)) => {
                 let (bar, head) = match kind {
@@ -124,7 +162,7 @@ pub fn to_html(md: &str, c: &Colors, imgs: &Images) -> String {
                     }
                     None => (c.border, format!("<font color=\"{}\">", c.subtext)),
                 };
-                quotes.push(kind.is_none());
+                quotes.push((kind.is_none(), false));
                 let (tw, cw) = if lists == 0 { (" width=\"100%\"", " width=\"99%\"") } else { ("", "") };
                 events.push(html_ev(format!(
                     "<table{tw} border=\"0\" cellspacing=\"0\" cellpadding=\"0\"><tr>\
@@ -132,8 +170,11 @@ pub fn to_html(md: &str, c: &Colors, imgs: &Images) -> String {
                 )));
             }
             Event::End(TagEnd::BlockQuote(_)) => {
-                let font = if quotes.pop().unwrap_or(false) { "</font>" } else { "" };
-                events.push(html_ev(format!("{font}</td></tr></table>")));
+                match quotes.pop() {
+                    Some((_, true)) => events.push(html_ev("</ul>".into())),
+                    Some((font, false)) => events.push(html_ev(format!("{}</td></tr></table>", if font { "</font>" } else { "" }))),
+                    None => {}
+                }
             }
             // 数式は記号を文字に直して等幅で出す（HelpView は数式を描けない。texmath.rs）
             Event::InlineMath(t) => events.push(html_ev(format!("<tt>{}</tt>", escape(&super::texmath::to_text(&t))))),
@@ -265,6 +306,17 @@ mod tests {
 > ```");
         assert_eq!(h.matches("<table").count(), 2); // 引用の 2 つだけ（コードの枠を入れ子にしない）
         assert!(h.contains("<pre>a"));
+    }
+
+    #[test]
+    fn tables_and_quotes_in_a_quote_are_not_nested_tables() {
+        let h = conv("> | a | b |\n> |---|---|\n> | 1 | 2 |\n>\n> > inner\n> > > deeper\n\n> again\n");
+        // 外側の引用 2 つだけが表になる
+        assert_eq!(h.matches("<table").count(), 2, "{h}");
+        assert!(h.contains("<b>a | b</b><br>"), "{h}");
+        assert!(h.contains("1 | 2<br>"), "{h}");
+        assert_eq!(h.matches("<ul>").count(), h.matches("</ul>").count());
+        assert!(h.contains("inner") && h.contains("deeper"));
     }
 
     #[test]

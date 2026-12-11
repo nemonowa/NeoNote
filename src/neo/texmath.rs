@@ -18,8 +18,46 @@ pub fn to_text(tex: &str) -> String {
     out
 }
 
+/// 入れ子の深さの上限。`\sqrt\sqrt…` や `x^{y^{…}}` は再帰で読むので、深すぎる入れ子は残りを文字のまま出す
+/// （画面のスレッドのスタックがあふれて、アプリごと落ちないように）。
+const MAX_DEPTH: usize = 64;
+
+thread_local! {
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 再帰の深さを数える。上限を超えたら None（呼び出し側は残りを文字のまま出す）。
+struct Depth;
+
+impl Depth {
+    fn enter() -> Option<Depth> {
+        DEPTH.with(|d| {
+            if d.get() >= MAX_DEPTH {
+                None
+            } else {
+                d.set(d.get() + 1);
+                Some(Depth)
+            }
+        })
+    }
+}
+
+impl Drop for Depth {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// 深すぎる入れ子の残りを、読まずに文字のまま返す。
+fn rest_raw(c: &[char], i: &mut usize) -> String {
+    let s: String = c[(*i).min(c.len())..].iter().collect();
+    *i = c.len();
+    s
+}
+
 /// `stop` の文字（`}` など）か終わりまでを読む。
 fn expr(c: &[char], i: &mut usize, stop: Option<char>) -> String {
+    let Some(_depth) = Depth::enter() else { return rest_raw(c, i) };
     let mut out = String::new();
     while *i < c.len() {
         let ch = c[*i];
@@ -61,6 +99,7 @@ fn expr(c: &[char], i: &mut usize, stop: Option<char>) -> String {
 
 /// 命令の引数を 1 つ（`{…}`・`\命令`・1 文字）。空白は飛ばす。
 fn arg(c: &[char], i: &mut usize) -> String {
+    let Some(_depth) = Depth::enter() else { return rest_raw(c, i) };
     while *i < c.len() && c[*i] == ' ' {
         *i += 1;
     }
@@ -214,6 +253,19 @@ fn blackboard(c: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::to_text;
+
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        // 画面のスレッドと同じ 1 MB のスタックで、深い入れ子でも落ちない（残りは文字のまま出る）
+        let s = format!("{}x", "\\sqrt".repeat(20_000));
+        let h = std::thread::Builder::new().stack_size(1 << 20).spawn(move || to_text(&s)).unwrap();
+        let out = h.join().expect("stack overflow");
+        assert!(out.starts_with('√'));
+        let s = format!("x{}", "^{y".repeat(20_000));
+        let h = std::thread::Builder::new().stack_size(1 << 20).spawn(move || to_text(&s)).unwrap();
+        assert!(h.join().is_ok());
+        assert_eq!(to_text(r"\sqrt{\sqrt{x}}"), "√(√x)");
+    }
 
     #[test]
     fn symbols_scripts_and_fractions() {

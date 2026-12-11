@@ -9,6 +9,8 @@ use std::path::Path;
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// 1 つの表から出す行の上限（それより後ろは省く。一覧が固まらないように）。
 const MAX_ROWS: usize = 200_000;
+/// 1 つの表から読む行の中身の合計の上限（バイト）。
+const MAX_BYTES: usize = 256 * 1024 * 1024;
 /// 読むデータベースの大きさの上限。
 const MAX_FILE: u64 = 512 << 20;
 
@@ -88,6 +90,8 @@ impl<'a> Db<'a> {
         let mut seen = HashSet::new();
         let mut stack = vec![root];
         let mut cut = false;
+        // 行の中身の合計（はみ出した続きのページは、壊れたファイルでは多くのセルから共有されうる）
+        let mut bytes = 0usize;
         // 左から順に読むため、子は逆順に積む
         while let Some(pg) = stack.pop() {
             if !seen.insert(pg) {
@@ -118,6 +122,11 @@ impl<'a> Db<'a> {
                         let c = ptrs(i, 8).ok_or("壊れています")?;
                         let (plen, a) = varint(page, c).ok_or("壊れています")?;
                         let (rowid, r) = varint(page, c + a).ok_or("壊れています")?;
+                        bytes = bytes.saturating_add(plen as usize);
+                        if bytes > MAX_BYTES {
+                            cut = true;
+                            return Ok(cut);
+                        }
                         let payload = self.payload(page, c + a + r, plen as usize)?;
                         out.push((rowid as i64, payload));
                     }
@@ -221,7 +230,7 @@ struct Table {
 
 fn schema(db: &Db) -> Result<(Vec<Table>, Vec<String>), String> {
     let mut rows = Vec::new();
-    db.rows(1, usize::MAX, &mut rows)?;
+    db.rows(1, MAX_ROWS, &mut rows)?;
     let mut tables = Vec::new();
     let mut sqls = Vec::new();
     for (_, r) in rows {

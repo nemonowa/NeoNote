@@ -11,6 +11,10 @@ const RT_MANIFEST: u32 = 24;
 /// 1 つの段の項目の数の上限。
 const MAX_ENTRIES: usize = 4096;
 
+/// 取り出すリソースの数と、取り出す量の合計の上限（細工したファイルで、メモリを使い切らないように）。
+const MAX_RES: usize = 4096;
+const MAX_TOTAL: usize = 256 * 1024 * 1024;
+
 fn u16_at(b: &[u8], p: usize) -> Option<u16> {
     b.get(p..p + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
@@ -117,14 +121,21 @@ impl<'a> Pe<'a> {
         if self.rsrc == 0 {
             return out;
         }
+        // 段の位置は書かれた値なので、別の項目が同じ段を指すこともある（読む回数と複製が掛け算で増える）。
+        // 同じ段は 1 回だけ読み、取り出す数と量にも上限を付ける
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
         for (kind, kd, ksub) in self.dir(self.rsrc) {
             let Ok(kind) = kind else { continue };
-            if !ksub || !matches!(kind, RT_ICON | RT_GROUP_ICON | RT_VERSION | RT_MANIFEST) {
+            if !ksub || !matches!(kind, RT_ICON | RT_GROUP_ICON | RT_VERSION | RT_MANIFEST) || !seen.insert(kd) {
                 continue;
             }
             for (name, nd, nsub) in self.dir(kd) {
-                if !nsub {
+                if !nsub || !seen.insert(nd) {
                     continue;
+                }
+                if out.len() >= MAX_RES || total > MAX_TOTAL {
+                    return out;
                 }
                 // 言語の段は、最初の 1 つだけ使う
                 let Some((_, ld, lsub)) = self.dir(nd).into_iter().next() else { continue };
@@ -137,6 +148,7 @@ impl<'a> Pe<'a> {
                     Ok(n) => (n.to_string(), Some(n)),
                     Err(s) => (s, None),
                 };
+                total = total.saturating_add(data.len());
                 out.push(Res { kind, name: label, id, data: data.to_vec() });
             }
         }
@@ -148,11 +160,20 @@ impl<'a> Pe<'a> {
 fn build_ico(group: &[u8], icon: impl Fn(u32) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let n = u16_at(group, 4)? as usize;
     let mut imgs = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut size = 0usize;
     for i in 0..n {
         let e = 6 + i * 14;
         let fields = group.get(e..e + 12)?;
         let id = u16_at(group, e + 12)? as u32;
+        if !ids.insert(id) {
+            continue; // 同じ画像を何度も入れない
+        }
         if let Some(img) = icon(id) {
+            size = size.saturating_add(img.len());
+            if size > MAX_TOTAL {
+                break;
+            }
             imgs.push((fields.to_vec(), img));
         }
     }
@@ -224,8 +245,13 @@ fn files(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let res = pe.resources();
     let icon = |id: u32| res.iter().find(|r| r.kind == RT_ICON && r.id == Some(id)).map(|r| r.data.clone());
     let mut out = Vec::new();
+    let mut total = 0usize;
     for r in res.iter().filter(|r| r.kind == RT_GROUP_ICON) {
+        if total > MAX_TOTAL {
+            break; // 組が同じ大きな画像を何度も指すと、組み立てる .ico の合計が膨らむ
+        }
         if let Some(ico) = build_ico(&r.data, icon) {
+            total = total.saturating_add(ico.len());
             let name: String = r.name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
             out.push((format!("icons/{name}.ico"), ico));
         }
@@ -243,7 +269,7 @@ fn files(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn read_all(p: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(p).map_err(|e| e.to_string())
+    super::document::read_capped(p, 1024 * 1024 * 1024)
 }
 
 pub fn list_bytes(b: &[u8]) -> Result<Vec<Entry>, String> {

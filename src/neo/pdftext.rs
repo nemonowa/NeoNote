@@ -1,22 +1,25 @@
 // PDF から文字だけを取り出す簡易表示用（GUI なし）。レイアウト・画像・フォントは再現しない。
 // 文字の取り出しは lopdf。ToUnicode を持たないフォントや画像だけのページ（スキャン）は文字が出ない。
-use lopdf::Document;
+use lopdf::{Document, LoadOptions};
 
 /// これを超える PDF は読まない（壊れた PDF による暴走・メモリ消費を避ける）。
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// 1 つのストリーム（読み込み時）と 1 ページの中身を、解凍してよい大きさの上限。小さな圧縮データが巨大に膨らむ PDF で、
+/// メモリを使い切らないように（lopdf は既定では上限なし）。
+const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// ページごとの文字（ページ番号は 1 から）。
 pub fn extract(bytes: &[u8]) -> Result<Vec<String>, String> {
     if bytes.len() > MAX_BYTES {
         return Err(if crate::lang::is_en() { format!("PDF is too large (limit {} MiB)", MAX_BYTES / 1024 / 1024) } else { format!("PDF が大きすぎます（上限 {} MiB）", MAX_BYTES / 1024 / 1024) });
     }
-    let doc = Document::load_mem(bytes).map_err(|e| if crate::lang::is_en() { format!("Cannot read the PDF: {e}") } else { format!("PDF を読めません: {e}") })?;
+    let doc = Document::load_mem_with_options(bytes, LoadOptions { max_decompressed_size: Some(MAX_DECOMPRESSED), ..Default::default() }).map_err(|e| if crate::lang::is_en() { format!("Cannot read the PDF: {e}") } else { format!("PDF を読めません: {e}") })?;
     if doc.is_encrypted() {
         return Err(crate::lang::tr("暗号化された PDF は表示できません", "Encrypted PDFs cannot be shown").into());
     }
     let nums: Vec<u32> = doc.get_pages().keys().copied().collect();
     // 1 ページずつ取る（取れなかったページだけ空にして、残りは出す）
-    Ok(nums.iter().map(|n| doc.extract_text(&[*n]).unwrap_or_default()).collect())
+    Ok(nums.iter().map(|n| doc.extract_text_with_limit(&[*n], MAX_DECOMPRESSED).unwrap_or_default()).collect())
 }
 
 fn esc(s: &str, out: &mut String) {

@@ -23,6 +23,9 @@ fn u32_be(b: &[u8], p: usize) -> Option<u32> {
     b.get(p..p + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// 1 つのファイルから取り出す画像の合計の上限（バイト）。
+const MAX_TOTAL: usize = 256 * 1024 * 1024;
+
 fn is_ico(b: &[u8]) -> bool {
     b.len() >= 6 && b[0] == 0 && b[1] == 0 && matches!(b[2], 1 | 2) && b[3] == 0 && u16_le(b, 4).is_some_and(|n| n > 0)
 }
@@ -69,11 +72,22 @@ fn ico_items(b: &[u8]) -> Result<Vec<Item>, String> {
     }
     let n = u16_le(b, 4).unwrap_or(0) as usize;
     let mut out = Vec::new();
+    // 項目の位置と長さは書かれた値なので、全項目が同じ大きなデータを指すこともある（最大 65535 回の複製になる）。
+    // 同じ範囲は 1 回だけ出し、複製する量の合計にも上限を付ける
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
     for i in 0..n {
         let e = 6 + i * 16;
         let (Some(len), Some(off)) = (u32_le(b, e + 8), u32_le(b, e + 12)) else { break };
         let (len, off) = (len as usize, off as usize);
         let Some(data) = off.checked_add(len).and_then(|end| b.get(off..end)) else { continue };
+        if !seen.insert((off, len)) {
+            continue;
+        }
+        total = total.saturating_add(len);
+        if total > MAX_TOTAL {
+            break;
+        }
         // 幅・高さの 0 は 256
         let side = |v: u8| if v == 0 { 256 } else { v as u32 };
         let (w, h) = (side(b[e]), side(b[e + 1]));
@@ -130,7 +144,7 @@ pub fn list_bytes(b: &[u8]) -> Result<Vec<Entry>, String> {
 }
 
 fn read_all(p: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(p).map_err(|e| e.to_string())
+    super::document::read_capped(p, 256 * 1024 * 1024)
 }
 
 pub fn list_file(p: &Path) -> Result<Vec<Entry>, String> {
@@ -205,6 +219,27 @@ mod tests {
         assert_eq!(u32_le(bmp, 2), Some(bmp.len() as u32));
         assert_eq!(u32_le(bmp, 10), Some(14 + 40), "32 ビットは色の表なし");
         assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 2, "高さは色の部分だけ");
+    }
+
+    #[test]
+    fn ico_entries_pointing_at_the_same_data_are_listed_once() {
+        // 全項目が同じデータを指す .ico で、データを項目の数だけ複製しない
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        let mut b = ico(&[(0, png)]);
+        let n = 1000u16;
+        let entry = b[6..22].to_vec();
+        let body = b[22..].to_vec();
+        let off = 6 + 16 * n as u32;
+        let mut x = vec![0, 0, 1, 0];
+        x.extend(n.to_le_bytes());
+        for _ in 0..n {
+            let mut e = entry.clone();
+            e[12..16].copy_from_slice(&off.to_le_bytes());
+            x.extend(e);
+        }
+        x.extend(body);
+        b = x;
+        assert_eq!(list_bytes(&b).unwrap().len(), 1);
     }
 
     #[test]

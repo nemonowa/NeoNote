@@ -262,7 +262,8 @@ fn dds(b: &[u8]) -> Option<Rgba> {
             }
             let s = m.trailing_zeros();
             let max = m >> s;
-            (((v & m) >> s) * 255 / max.max(1)) as u8
+            // 32 ビットの面（R32 など）では 255 倍が u32 からあふれるので u64 で計算する
+            (((v & m) >> s) as u64 * 255 / max.max(1) as u64) as u8
         };
         for i in 0..w * h {
             let s = data.get(i * pb..i * pb + pb)?;
@@ -342,16 +343,18 @@ fn psd(b: &[u8]) -> Option<Rgba> {
     p += 2;
     let n = w * h;
     let mut planes: Vec<Vec<u8>> = Vec::new();
+    // 絵に使うのは先頭の 4 面（グレーは 2 面）まで。残り（アルファの追加の面など、最大 56 面）は展開しない
+    let used = channels.min(if mode == 1 { 2 } else { 4 });
     match comp {
         0 => {
-            for c in 0..channels {
+            for c in 0..used {
                 planes.push(b.get(p + c * n..p + (c + 1) * n)?.to_vec());
             }
         }
         1 => {
             let counts = p;
             p += channels * h * 2;
-            for c in 0..channels {
+            for c in 0..used {
                 let mut plane = Vec::with_capacity(n);
                 for y in 0..h {
                     let len = u16be(b, counts + (c * h + y) * 2)?;
