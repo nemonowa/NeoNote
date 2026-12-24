@@ -426,8 +426,12 @@ struct Ui {
     app: app::App,
     win: Window,
     editor: TextEditor,
+    /// 編集領域を一度でも描いたか。FLTK の行の高さは最初の描画で決まり、それまでは 0（`editor_pos` を参照）。
+    editor_drawn: Cell<bool>,
     /// md の Preview 用の表示部品（編集領域と同じ場所に出し入れする。使うまでは隠す）。
     preview: HelpView,
+    /// Preview に出している画像の、元の大きさの物（`hold_preview_images` を参照）。
+    preview_images: RefCell<Vec<fltk::image::SharedImage>>,
     /// 動画の再生の画面（Preview の代わりに出す）。
     video: crate::ui::videoview::VideoView,
     /// フォントの見本の画面（Preview の代わりに出す）。
@@ -3408,7 +3412,18 @@ impl Ui {
         let kind = self.view_kind(d);
         let is_pdf = kind == viewmode::Kind::Pdf;
         let path = d.st.borrow().path.clone();
-        let max_w = (self.editor.w().max(self.win.w() - 20) - 30).max(100); // 隠れている部品の幅は当てにならないので、編集領域・ウィンドウの幅から決める
+        // 隠れている部品の幅は当てにならないので、本文の行の幅から右の欄を引いて決める。
+        // 表示の幅を超える画像は、FLTK が割り付けをやり直す時に数え間違えて残る（メモリが減らない）ので、必ず収める
+        let side_w = if self.side.widget.visible() { self.side_w.get() } else { 0 };
+        let max_w = (self.body.w() - side_w - 30).max(100);
+        let used = RefCell::new(Vec::new());
+        let size_of = |p: &Path| {
+            let size = image_size(p);
+            if size.is_some() {
+                used.borrow_mut().push(p.to_path_buf());
+            }
+            size
+        };
         let html = if kind == viewmode::Kind::Archive {
             match (d.archive.borrow().as_ref(), path.as_deref()) {
                 (Some(v), Some(p)) => archive::to_html(log::file_name(&p.to_string_lossy()), &**v, archive::second_size_label(p, &**v), &bg, &fg, &hex(color_subtext())),
@@ -3447,7 +3462,7 @@ impl Ui {
             }
         } else if kind == viewmode::Kind::Html {
             let base = path.as_deref().and_then(|p| p.parent());
-            let imgs = markdown::Images { base, max_w, size_of: &image_size };
+            let imgs = markdown::Images { base, max_w, size_of: &size_of };
             htmlview::to_html(&d.buf.text(), &bg, &fg, &hex(color_accent()), &hex(color_subtext()), &imgs)
         } else if kind == viewmode::Kind::Sheet {
             let text = d.buf.text();
@@ -3455,12 +3470,12 @@ impl Ui {
             sheet::to_html(&text, delim, &bg, &fg, &hex(color_subtext()))
         } else if kind == viewmode::Kind::Image {
             match path.map(|p| shown_image(&p)) {
-                Some(p) => imagefile::page_html(&p, image_size(&p), max_w, &bg, &fg),
+                Some(p) => imagefile::page_html(&p, size_of(&p), max_w, &bg, &fg),
                 None => pdftext::message_html("", &bg, &fg),
             }
         } else if !is_pdf {
             let base = path.as_deref().and_then(|p| p.parent());
-            let imgs = markdown::Images { base, max_w, size_of: &image_size };
+            let imgs = markdown::Images { base, max_w, size_of: &size_of };
             let (link, subtext) = (hex(color_accent()), hex(color_subtext()));
             let sub = hex(mix(color_main(), color_text(), 7));
             let border = hex(mix(color_main(), color_text(), 25));
@@ -3477,7 +3492,19 @@ impl Ui {
         pv.set_color(rgb(color_main()));
         pv.set_text_font(self.font.get());
         pv.set_text_size(self.size.get());
+        pv.set_value(""); // 前の画像を先に手放す（新しい画像と同時に持たない）
+        self.hold_preview_images(used.into_inner());
         pv.set_value(&html);
+    }
+
+    /// Preview に出す画像を、元の大きさで先に読んで持っておく（前の画像は手放す）。
+    /// FLTK は縮めた画像を作る時に元の画像も読み、先に読んだ物が無いと、その元の画像をいつまでも手放さない
+    /// （画像を 1 枚見るたびに、元の大きさの分のメモリと GDI のハンドルが残る）。
+    fn hold_preview_images(&self, mut paths: Vec<PathBuf>) {
+        self.preview_images.borrow_mut().clear();
+        paths.sort();
+        paths.dedup();
+        *self.preview_images.borrow_mut() = paths.iter().filter_map(|p| fltk::image::SharedImage::load(p).ok()).collect();
     }
 
     /// 表示中の文書が Preview なら描き直す（配色・文字サイズ・フォントを変えたあと）。
@@ -5271,12 +5298,20 @@ impl Ui {
         }
     }
 
+    /// 編集領域の (x, y) にある文字の位置。まだ一度も描いていなければ None。
+    /// FLTK の行の高さは最初の描画まで 0 で、その間に `xy_to_position` を呼ぶと 0 除算で落ちる
+    /// （窓を出した直後や、Preview から Text へ替えた直後）。`xy_to_position` は必ずここを通して呼ぶ。
+    fn editor_pos(&self, x: i32, y: i32, kind: PositionType) -> Option<i32> {
+        self.editor_drawn.get().then(|| self.editor.xy_to_position(x, y, kind))
+    }
+
     /// 知らせのタブの「更新する／更新しない」を押したか（押した位置で見る）。押していれば処理して true。
     fn click_update_link(self: &Rc<Self>) -> bool {
         use crate::neo::update;
         let d = self.doc();
         let Some(latest) = d.update.borrow().clone() else { return false };
-        let pos = self.editor.xy_to_position(app::event_x(), app::event_y(), PositionType::Character).max(0) as usize;
+        let Some(pos) = self.editor_pos(app::event_x(), app::event_y(), PositionType::Character) else { return false };
+        let pos = pos.max(0) as usize;
         let text = d.buf.text();
         let Some((_, _, link)) = update::links(&text, crate::lang::is_en()).into_iter().find(|(s, e, _)| (*s..*e).contains(&pos)) else { return false };
         match link {
@@ -5937,7 +5972,6 @@ impl Ui {
             self.side_peeking.set(false);
             peekwin::hide();
         }
-        // フォルダ・zip のタブは本文を持たず、FLTK の文字の高さが 0 のままで xy_to_position が 0 除算になりうる
         let usable = self.win.visible() && ed.visible() && d.archive.borrow().is_none() && !d.preview.get() && !d.st.borrow().hex && !d.st.borrow().loading;
         let (ex, ey) = (mx - self.win.x_root(), my - self.win.y_root());
         let inside = ex >= ed.x() + self.gutter_width() && ex < ed.x() + ed.w() - app::scrollbar_size() && ey >= ed.y() && ey < ed.y() + ed.h();
@@ -5947,7 +5981,7 @@ impl Ui {
             }
             return;
         }
-        let pos = ed.xy_to_position(ex, ey, PositionType::Character);
+        let Some(pos) = self.editor_pos(ex, ey, PositionType::Character) else { return };
         // 出している値の上にいる間はそのまま。外れたら消す
         if let Some((id, s, e)) = self.peek_at.get() {
             if id == d.id && pos >= s && pos < e {
@@ -6174,20 +6208,19 @@ impl Ui {
     /// 縮小表示の「見えている範囲」を、本文のスクロールに合わせる（0.1 秒のタイマーから呼ぶ。変わったときだけ描き直す）。
     fn update_side_view(&self) {
         self.place_side_tree();
-        // 窓を出す前は文字の高さがまだ 0 で、xy_to_position が FLTK の中で 0 除算になる
         if !self.side.widget.visible() || !self.editor.visible() || !self.win.shown() {
             return;
         }
         let ed = &self.editor;
         let d = self.doc();
         // フォルダ・zip のタブは縮小表示の代わりにツリーマップを描くので、見えている範囲（top・visible）は使わない。
-        // 本文を持たないタブでは FLTK の文字の高さが 0 のままのことがあり、xy_to_position が 0 除算で落ちる。
         if d.archive.borrow().is_some() {
             return;
         }
         let x = ed.x() + self.gutter_width() + 4;
-        let top_pos = ed.xy_to_position(x, ed.y() + 2, PositionType::Cursor);
-        let bottom_pos = ed.xy_to_position(x, ed.y() + ed.h() - app::scrollbar_size() - 2, PositionType::Cursor);
+        // まだ描いていなければ、描いた後の見回り（0.1 秒ごと）で合わせる
+        let Some(top_pos) = self.editor_pos(x, ed.y() + 2, PositionType::Cursor) else { return };
+        let Some(bottom_pos) = self.editor_pos(x, ed.y() + ed.h() - app::scrollbar_size() - 2, PositionType::Cursor) else { return };
         // 同じ文書・同じ本文・同じ表示位置なら数え直さない（先頭から数えるので、大きな文書の末尾では重い）
         let view_key = (d.id, d.edits.get(), top_pos, bottom_pos);
         if self.side_view_key.replace(view_key) == view_key {
@@ -6567,7 +6600,7 @@ impl Ui {
         if ex < ed.x() + self.gutter_width() {
             return false;
         }
-        let pos = ed.xy_to_position(ex, ey, PositionType::Character);
+        let Some(pos) = self.editor_pos(ex, ey, PositionType::Character) else { return false };
         let buf = &d.buf;
         let (ls, le) = (buf.line_start(pos), buf.line_end(pos));
         if pos < ls || pos >= le {
@@ -7159,7 +7192,9 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
         app,
         win: win.clone(),
         editor: editor.clone(),
+        editor_drawn: Cell::new(false),
         preview: preview.clone(),
+        preview_images: RefCell::new(Vec::new()),
         video: video.clone(),
         fontview: fontview.clone(),
         nbt_tree: nbt_tree.clone(),
@@ -7286,7 +7321,9 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
     editor.super_handle_first(false);
     let u = Rc::clone(&ui);
     editor.handle(move |_, ev| {
-        if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Right {
+        if ev == Event::Push && !u.editor_drawn.get() {
+            true // 描く前のクリックは捨てる（FLTK の中でも、押した位置を求める時に 0 で割って落ちる）
+        } else if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Right {
             u.context_menu();
             true
         } else if ev == Event::Push && app::event_mouse_button() == app::MouseButton::Left && !app::is_event_shift() && u.click_update_link() {
@@ -7383,7 +7420,11 @@ pub fn run(paths: Vec<String>, new_window: bool) -> Result<(), FltkError> {
     // 検索バーの置換の段は編集領域に重ねてあるので、編集領域が描き直されるたびに描き直す
     let sb = find_bar.clone();
     editor.super_draw_first(true);
-    editor.draw(move |_| sb.redraw_overlay());
+    let u = Rc::clone(&ui);
+    editor.draw(move |_| {
+        u.editor_drawn.set(true); // FLTK の描画が先に済んでいる（super_draw_first）ので、行の高さはもう決まっている
+        sb.redraw_overlay();
+    });
     // 検索バーの入力欄のキー（既定の処理より先に受ける）
     let u = Rc::clone(&ui);
     let mut find_input = find_bar.input.clone();
@@ -7510,6 +7551,13 @@ fn auto_previews(k: viewmode::Kind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 描く前の編集領域で呼ぶと 0 除算で落ちるので、`editor_pos` の外から直接呼ばない。
+    #[test]
+    fn xy_to_position_is_only_called_through_editor_pos() {
+        let call = concat!(".xy_to_", "position(");
+        assert_eq!(include_str!("app.rs").matches(call).count(), 1);
+    }
 
     #[test]
     fn title_path_hides_the_exe_folder() {
