@@ -10,7 +10,7 @@
 ![Binary](https://img.shields.io/badge/binary-single%20exe-2ea44f)
 ![Tests](https://img.shields.io/badge/tests-587%20passed-brightgreen)
 
-![NeoNote](docs/screenshots/main.png)
+![フォルダの中の画像とコードを、面積図で一覧](docs/screenshots/main.png)
 
 </div>
 
@@ -34,6 +34,7 @@ Author   : argonaute_nemo
 
 ## ❱ 特徴【Highlights】
 
+- 🗺️ **面積図でフォルダを一望**：画像は絵のまま、コードは中の文字まで、開かずに見渡せる。大きさに比例した四角で並び、ホイールで拡大、ドラッグで移動。立体の表示や、zip の中もそのまま見られる
 - ⚡ **単一の実行ファイル**：インストール不要。ダウンロードしてすぐ使える
 - 🧹 **もっとシンプルに！**：行番号と右パネルは、マウスを画面の端へ寄せた時か `Alt` を押した時だけ表示
 - 🖱️ **省クリック！**：ツールバーのボタンは押せば主な操作、マウスを乗せると関連する操作の一覧
@@ -82,8 +83,12 @@ cargo build --release
 
 | | |
 |:---:|:---:|
-| ![右パネルとミニマップ](docs/screenshots/side_panel.png) | ![行番号はホバー時のみ表示](docs/screenshots/gutter_hover.png) |
-| 右パネル：ファイル情報とミニマップ | 行番号はマウスを左端へ寄せた時だけ表示 |
+| ![面積図 3D](docs/screenshots/treemap_3d.png) | ![zip の中の面積図](docs/screenshots/treemap_zip.png) |
+| 面積図 3D：フォルダの重なりを立体で | zip の中も、展開せずにそのまま一覧 |
+| ![コードの色分けとミニマップ](docs/screenshots/code.png) | ![一致した行の一覧](docs/screenshots/search_lines.png) |
+| コードの色分け・行番号・ミニマップ | フォルダや zip の中を検索して、一致した行を一覧 |
+| ![Markdown のプレビュー](docs/screenshots/markdown.png) | ![画像のプレビュー](docs/screenshots/image.png) |
+| Markdown のプレビュー | 画像を表示域いっぱいに |
 | ![NBT のツリー](docs/screenshots/nbt_tree.png) | ![SNBT で編集](docs/screenshots/nbt_snbt.png) |
 | level.dat をツリー形式で編集 | level.dat をテキスト（SNBT）で編集 |
 
