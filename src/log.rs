@@ -1,6 +1,8 @@
 // Log.java 互換の極小ロガー。INFO/DEBUG は `[Tag] msg`（stdout）、
 // WARN/ERROR は `[WARN] [Tag] msg` / `[ERROR] [Tag] msg`（stderr）。
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -10,6 +12,10 @@ pub enum Level {
     Warn = 2,
     Error = 3,
 }
+
+/// 直近の動き（落ちた時の記録に付ける。`crashlog`）。表示の段階より細かい物も入れる。
+static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const RECENT_MAX: usize = 40;
 
 static MIN_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
@@ -49,7 +55,21 @@ pub fn file_name(path_or_url: &str) -> &str {
     }
 }
 
+/// 直近の動き（古い順）。落ちる途中に呼ぶので、ほかのスレッドが使っていれば待たずに空を返す。
+pub fn recent() -> Vec<String> {
+    RECENT.try_lock().map(|r| r.iter().cloned().collect()).unwrap_or_default()
+}
+
+fn remember(msg: &str) {
+    let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() >= RECENT_MAX {
+        r.pop_front();
+    }
+    r.push_back(msg.to_string());
+}
+
 pub fn log(level: Level, tag: &str, msg: &str) {
+    remember(msg);
     if (level as u8) < MIN_LEVEL.load(Ordering::Relaxed) {
         return;
     }
@@ -61,7 +81,6 @@ pub fn log(level: Level, tag: &str, msg: &str) {
     }
 }
 
-#[allow(dead_code)] // ログ API として debug レベルも揃えておく
 pub fn debug(tag: &str, msg: &str) { log(Level::Debug, tag, msg) }
 pub fn info(tag: &str, msg: &str) { log(Level::Info, tag, msg) }
 pub fn warn(tag: &str, msg: &str) { log(Level::Warn, tag, msg) }
@@ -76,6 +95,16 @@ mod tests {
         assert_eq!(file_name(r"C:\Users\x\foo.json"), "foo.json");
         assert_eq!(file_name("/home/x/foo.md"), "foo.md");
         assert_eq!(file_name("plain.txt"), "plain.txt");
+    }
+
+    #[test]
+    fn recent_keeps_the_latest_lines_even_when_not_shown() {
+        for i in 0..RECENT_MAX + 5 {
+            debug("t", &format!("recent-test {i}"));
+        }
+        let r = RECENT.lock().unwrap();
+        assert!(r.len() <= RECENT_MAX);
+        assert!(r.iter().any(|l| *l == format!("recent-test {}", RECENT_MAX + 4)));
     }
 
     #[test]

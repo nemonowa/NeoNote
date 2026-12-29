@@ -262,6 +262,113 @@ fn write_desktop_entry(dir: &Path, exe: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// `values` を HKCU の `prefix` の下へ書く（`prefix` はテストで別の場所へ書くため。ふだんは空）。
+#[cfg(windows)]
+fn write_registry(prefix: &str, values: &[crate::neo::assoc::Value]) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegSetKeyValueW(root: isize, key: *const u16, name: *const u16, kind: u32, data: *const c_void, len: u32) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const REG_SZ: u32 = 1;
+    let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain([0]).collect() };
+    for v in values {
+        let (key, name, data) = (wide(&format!("{prefix}{}", v.key)), wide(&v.name), wide(&v.data));
+        // SAFETY: どれも 0 で終わる UTF-16 で、呼び出しの間は生きている。長さはバイト数（終わりの 0 を含む）
+        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
+        if r != 0 {
+            return Err(io::Error::from_raw_os_error(r));
+        }
+    }
+    Ok(())
+}
+
+/// `types` のうち、まだ NeoNote の登録（種類ごとのアイコン付き）で開くようになっていない数。
+#[cfg(windows)]
+pub fn types_left(types: &[String]) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn AssocQueryStringW(flags: u32, what: i32, assoc: *const u16, extra: *const u16, out: *mut u16, len: *mut u32) -> i32;
+    }
+    const ASSOCSTR_PROGID: i32 = 20;
+    let now = |ext: &str| {
+        let key: Vec<u16> = std::ffi::OsStr::new(&format!(".{ext}")).encode_wide().chain([0]).collect();
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: key は 0 で終わる。書き込みは len（文字数）まで
+        let r = unsafe { AssocQueryStringW(0, ASSOCSTR_PROGID, key.as_ptr(), std::ptr::null(), buf.as_mut_ptr(), &mut len) };
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        (r == 0).then(|| String::from_utf16_lossy(&buf[..end]))
+    };
+    types.iter().filter(|e| now(e).as_deref() != Some(&crate::neo::assoc::id_of(e))).count()
+}
+
+#[cfg(not(windows))]
+pub fn types_left(_types: &[String]) -> usize {
+    0
+}
+
+/// `list` を HKCU の `prefix` の下から消す。もう無い物は、消えたのと同じに扱う。
+#[cfg(windows)]
+fn clean_registry(prefix: &str, list: &[crate::neo::assoc::Removal]) -> io::Result<()> {
+    use crate::neo::assoc::Removal;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegDeleteTreeW(root: isize, key: *const u16) -> i32;
+        fn RegDeleteKeyValueW(root: isize, key: *const u16, name: *const u16) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain([0]).collect() };
+    for x in list {
+        // SAFETY: どれも 0 で終わる UTF-16 で、呼び出しの間は生きている
+        let r = match x {
+            Removal::Key(k) => unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&format!("{prefix}{k}")).as_ptr()) },
+            Removal::Value(k, n) => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(&format!("{prefix}{k}")).as_ptr(), wide(n).as_ptr()) },
+        };
+        if r != 0 && r != ERROR_FILE_NOT_FOUND {
+            return Err(io::Error::from_raw_os_error(r));
+        }
+    }
+    Ok(())
+}
+
+/// NeoNote を、`types` のファイルを開くソフトの候補として Windows に登録し、`dropped` の登録を消す。
+#[cfg(windows)]
+pub fn register_types(types: &[String], dropped: &[String], icon: &dyn Fn(Option<&str>) -> String) -> io::Result<()> {
+    use std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, a: *const c_void, b: *const c_void);
+    }
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    if !types.is_empty() {
+        let exe = std::env::current_exe()?;
+        write_registry("", &crate::neo::assoc::values(&exe.to_string_lossy(), types, icon, crate::lang::is_en()))?;
+    }
+    clean_registry("", &crate::neo::assoc::removals(dropped, types.is_empty()))?;
+    // エクスプローラーに、アイコンを読み直させる
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null()) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_types(types: &[String], dropped: &[String], icon: &dyn Fn(Option<&str>) -> String) -> io::Result<()> {
+    let _ = (crate::neo::assoc::values("", types, icon, false), crate::neo::assoc::removals(dropped, false));
+    Err(io::Error::new(io::ErrorKind::Unsupported, crate::lang::tr("Windows だけの機能です", "Windows only")))
+}
+
+/// Windows の「既定のアプリ」の、NeoNote の画面を開く。
+pub fn open_default_apps() -> io::Result<()> {
+    let mut c = Command::new("explorer");
+    c.arg(format!("ms-settings:defaultapps?registeredAppUser={}", crate::neo::assoc::APP));
+    spawn_detached(c)
+}
+
 /// フォルダをファイルマネージャで開く。
 pub fn open_folder(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -493,7 +600,8 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// バイナリに埋め込んだ既定フォント（NeoFont）。
+/// バイナリに埋め込んだ既定フォント（NeoFont）。OS は名前でフォントを選ぶので、インストールされた NeoFont と
+/// 重ならないよう、中の名前は「NeoFont NeoNote」にしてある。差し替える時も、この名前にする。
 static BUNDLED_FONT: &[u8] = include_bytes!("../assets/NeoFont.ttf");
 
 /// NeoNote が自分で作るファイル（キャッシュ・取り出し・変換した画像など）を置くフォルダ。
@@ -771,6 +879,29 @@ fn local_fields(secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本物の関連付けには触らず、専用のキーの下に書いて読み返す（終わったら消す）。
+    #[cfg(windows)]
+    #[test]
+    fn registry_values_are_written_as_text() {
+        let root = format!(r"Software\NeoNoteTest{}", std::process::id());
+        let vals = crate::neo::assoc::values(r"C:\あ b\neonote.exe", &["md".to_string()], &|e| format!("C:\\{}.ico", e.unwrap_or("x")), false);
+        write_registry(&format!("{root}\\"), &vals).unwrap();
+        let read = |key: &str| {
+            let out = Command::new("reg").args(["query", &format!(r"HKCU\{root}\Software\{key}"), "/s"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let icon = read(r"Classes\NeoNote.md\DefaultIcon");
+        let before = read(r"Classes\.md\OpenWithProgids");
+        let dropped = clean_registry(&format!("{root}\\"), &crate::neo::assoc::removals(&["md".to_string()], true));
+        let again = clean_registry(&format!("{root}\\"), &crate::neo::assoc::removals(&["md".to_string()], true));
+        let after = read("");
+        let _ = Command::new("reg").args(["delete", &format!(r"HKCU\{root}"), "/f"]).output();
+        assert!(icon.contains("\"C:\\md.ico\""));
+        assert!(before.contains("NeoNote.md"));
+        assert!(dropped.is_ok() && again.is_ok());
+        assert!(!after.contains("NeoNote.md") && !after.contains("Capabilities"), "{after}");
+    }
 
     #[test]
     fn bundled_font_is_extracted_once_and_repaired() {

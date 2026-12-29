@@ -63,7 +63,10 @@ pub enum Action {
     OpenHomePage,
     CheckUpdate,
     MakeShortcut,
+    Associate,
     OpenRecent,
+    OpenBackup,
+    ListHits,
     OpenConfig,
     ViewHistory,
     RestoreHistory,
@@ -186,6 +189,7 @@ pub const LOAD: &[MenuEntry] = &[
     e("Font", "フォント", Action::ChooseFont),
     e("Config", "設定", Action::OpenConfig),
     e("Shortcut", "ショートカット", Action::MakeShortcut),
+    e("Associate", "関連付け", Action::Associate),
     ed("Update", "更新", Action::CheckUpdate),
     e("Exit", "終了", Action::Exit),
 ];
@@ -193,6 +197,7 @@ pub const SAVE: &[MenuEntry] = &[
     ed("Save", "保存", Action::Save),
     e("Save As", "別名保存", Action::SaveAs),
     e("Autosave", "自動保存", Action::ToggleAutoSave),
+    e("Backup", "控え", Action::OpenBackup),
 ];
 pub const UNDO: &[MenuEntry] = &[
     ed("Undo", "取消", Action::Undo),
@@ -228,6 +233,7 @@ pub const PASTE: &[MenuEntry] = &[
 ];
 pub const RUN: &[MenuEntry] = &[
     ed("Run", "実行", Action::RunCmd),
+    ed("Matches", "一致行", Action::ListHits),
     e("JSON", "JSON", Action::FormatJson),
     e("Header", "ヘッダー", Action::McHeader),
     ed("Datapack", "データパック", Action::NewDatapack),
@@ -373,7 +379,7 @@ pub fn describe(a: Action) -> &'static str {
         UndoAll => crate::lang::tr("開いてから今までの編集を全部取り消す", "Undo all edits since the file was opened"),
         RedoAll => crate::lang::tr("取り消した編集を全部やり直す", "Redo all undone edits"),
         ViewHistory => crate::lang::tr("過去に読み込んだファイルの一覧を見る", "View the list of previously loaded files"),
-        RestoreHistory => crate::lang::tr("履歴から以前の内容を選んで戻す", "Pick an earlier version from history and restore it"),
+        RestoreHistory => crate::lang::tr("履歴のファイルのうち、閉じている一番新しい物を開き直す", "Reopen the most recent file in the history that is not open"),
         Cut => crate::lang::tr("選択範囲を切り取る", "Cut the selection"),
         Copy => crate::lang::tr("選択範囲をコピーする（Ctrl+C）", "Copy the selection (Ctrl+C)"),
         Paste => crate::lang::tr("クリップボードの内容を貼り付ける（Ctrl+V）", "Paste from the clipboard (Ctrl+V)"),
@@ -413,7 +419,10 @@ pub fn describe(a: Action) -> &'static str {
         PrevTab => crate::lang::tr("左隣のタブへ移る", "Go to the tab on the left"),
         OpenHomePage => crate::lang::tr("NeoNote のホームページをブラウザで開く", "Open the NeoNote home page in the browser"),
         CheckUpdate => crate::lang::tr("新しい版が出ているか確かめる", "Check whether a new version is available"),
+        Associate => crate::lang::tr("NeoNote で開く種類の一覧を設定に出す。要らない種類を消して保存すると、まとめて登録される", "List the file types in the config. Delete the ones you do not want and save to register the rest"),
         MakeShortcut => crate::lang::tr("デスクトップに NeoNote のショートカットを作る", "Create a NeoNote shortcut on the desktop"),
+        OpenBackup => crate::lang::tr("上書き保存する前の中身（控え）を見る・戻す", "View or restore the content from before it was overwritten"),
+        ListHits => crate::lang::tr("検索中の文字列を含む行を、フォルダ・zip の中から集めて並べる (Ctrl+Shift+F)", "List the lines containing the search text in the folder or zip (Ctrl+Shift+F)"),
         OpenRecent => crate::lang::tr("最近開いたファイルから選んで開く", "Pick a recently opened file"),
         OpenConfig => crate::lang::tr("設定ファイル（config.txt）をタブで開く。保存すると反映される", "Open config.txt in a tab. Changes apply when saved"),
         FormatJson => crate::lang::tr("選択範囲（無ければ全文）の JSON を整形する", "Format the JSON in the selection (or the whole text)"),

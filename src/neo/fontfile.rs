@@ -91,7 +91,8 @@ mod tests {
     #[test]
     fn bundled_font_lists_chars_in_order() {
         let f = info(include_bytes!("../../assets/NeoFont.ttf")).unwrap();
-        assert!(!f.name.is_empty());
+        // 名前が「NeoFont」だと、利用者がインストールした別のデザインの NeoFont が、同梱の物の代わりに使われる
+        assert!(f.name.starts_with("NeoFont NeoNote"), "{}", f.name);
         assert!(f.chars.windows(2).all(|w| w[0] < w[1]));
         assert!(f.chars.contains(&('A' as u32)));
     }

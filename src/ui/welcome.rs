@@ -23,6 +23,7 @@ pub fn text() -> String {
             ("Ctrl+Tab", "タブの切り替え", "Switch tabs"),
             ("Ctrl+Shift+N", "新しいウィンドウ", "New window"),
             ("Ctrl+F", "検索", "Find"),
+            ("Ctrl+Shift+F", "フォルダ・zip の中で一致した行の一覧", "List matching lines in a folder or zip"),
             ("F3", "次の一致", "Next match"),
             ("Ctrl+H", "置換", "Replace"),
             ("Ctrl+G", "指定した行へ移動", "Go to line"),

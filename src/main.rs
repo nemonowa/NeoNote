@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
 mod audioplay;
+mod crashlog;
 mod neo;
 mod dev;
 mod jumplist;
@@ -114,6 +115,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Args { level, paths, new_window, after_update } = parse_args(&args);
     log::init(level.as_deref());
+    crashlog::install();
     if let Some(pid) = after_update {
         wait_for_window_to_close(pid);
     }

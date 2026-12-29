@@ -45,6 +45,42 @@ pub fn before_overwrite(target: &Path) -> Option<PathBuf> {
     copy_to(&dir, target)
 }
 
+/// `target` の控えがあれば、その場所。
+pub fn find(target: &Path) -> Option<PathBuf> {
+    let dir = DEST.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(path_for(&dir, target)).filter(|p| p.is_file())
+}
+
+/// `target` を控えの中身に戻す。今の中身は新しい控えになる（もう一度戻せば、元どおり）。
+pub fn restore(target: &Path) -> std::io::Result<()> {
+    let dir = DEST.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(std::io::ErrorKind::NotFound)?;
+    swap(&dir, target)?;
+    // この起動の次の保存で、入れ替えたばかりの控えを上書きしない
+    DONE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(target.to_path_buf());
+    Ok(())
+}
+
+/// 今の中身を別の名前で書き終えてから元のファイルを替え、最後に控えの名前にする（どこで失敗しても、どちらの中身も残る）。
+fn swap(dir: &Path, target: &Path) -> std::io::Result<()> {
+    let bak = path_for(dir, target);
+    let old = std::fs::read(&bak)?;
+    let mut next = bak.clone().into_os_string();
+    next.push(".new");
+    let next = PathBuf::from(next);
+    let had_current = target.exists();
+    if had_current {
+        std::fs::copy(target, &next)?;
+    }
+    if let Err(e) = super::document::write_atomic(target, &old) {
+        let _ = std::fs::remove_file(&next);
+        return Err(e);
+    }
+    if had_current {
+        std::fs::rename(&next, &bak)?;
+    }
+    Ok(())
+}
+
 fn copy_to(dir: &Path, target: &Path) -> Option<PathBuf> {
     let meta = std::fs::metadata(target).ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -78,6 +114,28 @@ mod tests {
         copy_to(&bak, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&pa).unwrap(), "a2"); // 1 世代だけ（上書き）
         assert!(copy_to(&bak, &root.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swapping_restores_the_old_content_and_keeps_the_current_one() {
+        let root = std::env::temp_dir().join(format!("neonote_bak_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (f, bak) = (root.join("a.txt"), root.join("bak"));
+        assert!(swap(&bak, &f).is_err()); // 控えが無い
+        std::fs::write(&f, "old").unwrap();
+        let kept = copy_to(&bak, &f).unwrap();
+        std::fs::write(&f, "new").unwrap();
+        swap(&bak, &f).unwrap();
+        assert_eq!((std::fs::read_to_string(&f).unwrap(), std::fs::read_to_string(&kept).unwrap()), ("old".into(), "new".into()));
+        swap(&bak, &f).unwrap();
+        assert_eq!((std::fs::read_to_string(&f).unwrap(), std::fs::read_to_string(&kept).unwrap()), ("new".into(), "old".into()));
+        // 元のファイルが消えていても戻せて、控えはそのまま残る
+        std::fs::remove_file(&f).unwrap();
+        swap(&bak, &f).unwrap();
+        assert_eq!((std::fs::read_to_string(&f).unwrap(), std::fs::read_to_string(&kept).unwrap()), ("old".into(), "old".into()));
+        assert_eq!(std::fs::read_dir(&bak).unwrap().count(), 1); // 作業用のファイルを残さない
         let _ = std::fs::remove_dir_all(&root);
     }
 

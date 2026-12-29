@@ -16,6 +16,7 @@
 //   lang=en                       画面の言葉。ja（既定。ja のときは書かない）・en
 //   theme=nureba                  配色。dark（既定）・light・nureba・geppaku・classic_dark・classic_light・nord・abyss・paper・sakura・discord・github・custom
 //   custom_main=#2b2b2b           theme=custom の色（custom_main・custom_sub・custom_accent・custom_text・custom_subtext）
+//   assoc.画像=png jpg            NeoNote に関連付ける種類（仲間ごとに 1 行。読むのは `neo::assoc`）
 //   history=C:\a\b.txt            過去に読み込んだファイルのパス履歴（新しい順に 1 行ずつ。最大 pathlog::MAX 件）
 //   session=C:\a\b.txt            終了時に開いていたタブ（左から順に 1 行ずつ。最大 SESSION_MAX 件）。引数なしで起動したとき開き直す
 //   session_active=C:\a\b.txt     終了時に表示していたタブ（session のどれか）

@@ -129,16 +129,6 @@ pub fn img_tag(path: &Path, size: Option<(i32, i32)>, max_w: i32) -> String {
     }
 }
 
-/// 画像 1 枚だけのページ（画像ファイルの Preview と、URL から開いた画像のウィンドウ）。
-/// 画像を読めなかった（`size` が None）ときは、その旨の 1 行にする。
-pub fn page_html(path: &Path, size: Option<(i32, i32)>, max_w: i32, bg: &str, fg: &str) -> String {
-    let body = match size {
-        Some(_) => format!("<p>{}</p>", img_tag(path, size, max_w)),
-        None => crate::lang::tr("<p>画像を読めませんでした（壊れている、または対応していない形式です）。</p>", "<p>Could not read the image (it is broken, or the format is not supported).</p>").to_string(),
-    };
-    format!("<html><body bgcolor=\"{bg}\" text=\"{fg}\">{body}</body></html>")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,13 +202,6 @@ mod tests {
         assert_eq!(resolve_local(Some(&dir), "data:image/png;base64,AAAA"), None);
         assert_eq!(resolve_local(None, "my pic.png"), None); // 基準が無い相対パス
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn page_html_shows_the_image_or_a_message() {
-        let ok = page_html(Path::new("/a.png"), Some((10, 10)), 400, "#000", "#fff");
-        assert!(ok.contains("<img src=\"/a.png\"") && ok.contains("bgcolor=\"#000\""));
-        assert!(page_html(Path::new("/a.png"), None, 400, "#000", "#fff").contains("読めませんでした"));
     }
 
     #[test]

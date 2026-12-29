@@ -56,7 +56,8 @@ Keywords: regex search, regular expression, whole word, smart case, find and rep
 | 置換 | `Ctrl+H`。置換欄 `Enter` か All で全置換（元に戻す 1 回で戻る）、Repl で 1 件ずつ。正規表現では `$1` `${name}` `$$` | `src/neo/replace.rs` `regex_replacements` |
 | 選択した文字列の検索 | 右クリックの Search（選んだ文字列を全て強調。文字どおり・大文字小文字を区別） | `src/app.rs` |
 | Web で検索 | 選択した文字列をブラウザで検索 | `src/app.rs` |
-| フォルダ・zip・ext イメージの検索 | 一覧の中の名前と、文字のファイルの本文を探し、一致する項目と親のフォルダだけに絞る（`/` を含めると道筋全体） | `src/neo/archive.rs` `search_contents` |
+| フォルダ・zip・ext イメージの検索 | 一覧の中の名前と、文字のファイルの本文を探し、一致する項目と親のフォルダだけに絞る（`/` を含めると道筋全体）。フォルダは並列に読む（最大 8 本） | `src/neo/archive.rs` `search_contents` |
+| 一致した行の一覧 | `Ctrl+Shift+F`（Run の Matches）。フォルダ・zip・イメージの中から検索中の文字列を含む行を集め、`道筋:行:桁: 本文` の形で新しいタブに並べる（1 行 1 件、5000 件まで）。行で Enter かダブルクリックすると、その場所を開く | `src/neo/linehits.rs`, `src/neo/archive.rs` `search_lines` |
 
 ## 文字コード・改行 Encodings & line endings
 Keywords: Shift_JIS, Windows-31J, EUC-JP, UTF-16, BOM, auto-detect encoding, CRLF LF, 文字化け, 文字コード, 改行コード
@@ -79,7 +80,7 @@ Keywords: markdown preview, html viewer, csv viewer, xlsx viewer, docx viewer, p
 | xlsx / ods | シートごとの表（数式は計算済みの値） | `src/neo/book.rs` |
 | docx / odt / pptx / odp / epub | 見出し・段落・リスト・表の文字だけの文書（pptx はスライドごと、epub は章ごと） | `src/neo/doctext.rs` |
 | PDF | 文字だけの簡易表示（レイアウト・画像は再現しない。画像だけのスキャンは文字が出ない） | `src/neo/pdftext.rs`（`lopdf`） |
-| 画像 | 表示（png・jpg・gif・bmp・webp・tiff・tga・dds・psd）。画像のパスへマウスを乗せると縮小画像 | `src/neo/imagefile.rs`, `src/neo/imgdecode.rs` |
+| 画像 | 縦横比を保って表示域いっぱいに表示（png・jpg・gif・bmp・webp・tiff・tga・dds・psd）。小さい画像も広げる。ドット絵や色の少ない図はくっきり、写真はなめらかに広げる（画像の大きさと色の数で自動で選ぶ）。画像のパスへマウスを乗せると縮小画像 | `src/ui/imageview.rs`, `src/neo/resample.rs`, `src/neo/imagefile.rs`, `src/neo/imgdecode.rs` |
 | 前後のファイル | Preview で ← →（動画・音声は Ctrl+← →）を押すと、同じフォルダの同じ種類の前後のファイルへ同じタブで切り替える | `src/neo/viewmode.rs` |
 | 音声 | MP3・FLAC・WAV・OGG・M4A・AAC・WMA などの再生（動画と同じ再生の行。位置・音量・Space・← →、別のタブを見ても鳴らしたまま）とタグの表示。Windows は Media Foundation、ほかと OGG は miniaudio（`audio` feature、既定で有効） | `src/ui/videoview.rs`, `src/audioplay.rs`, `vendor/miniaudio/`, `vendor/stb/` |
 | 動画 | mp4・mov・mkv・webm・wmv・avi などをタブの中で再生（再生・一時停止・位置・音量、Space・← →）。Windows のみ | `src/ui/videoview.rs`, `src/winmedia.rs` |
@@ -91,8 +92,8 @@ Keywords: zip viewer, tar viewer, tar.gz, ext4 image reader, ext2 ext3, read Lin
 
 | 対象 | 内容 | 場所 |
 | --- | --- | --- |
-| フォルダ | 再帰で一覧。**フォルダ単位の並列走査**（最大 8 本）。シンボリックリンクはたどらない。上限 5 万件 | `src/neo/archive.rs` `list_dir` |
-| zip | 目録を読んで一覧（圧縮前後の大きさ）。名前の変更（`Rename (text)`）は zip とフォルダだけ | `src/neo/archive.rs`, `inflate.rs`, `deflate.rs` |
+| フォルダ | 再帰で一覧。**フォルダ単位の並列走査**（最大 8 本）。シンボリックリンクはたどらない。上限 500 万件 | `src/neo/archive.rs` `list_dir` |
+| zip | 目録を読んで一覧（圧縮前後の大きさ）。中のファイルはダブルクリック（右クリックの「NeoNote で開く」）で、一時フォルダへ読み取り専用で取り出して開く（64 MiB まで。zip には書き戻さない）。名前の変更（`Rename (text)`）は zip とフォルダだけ | `src/neo/archive.rs`, `inflate.rs`, `deflate.rs` |
 | tar / tar.gz / tgz / gz | ustar・GNU・PAX の名前と大きさの一覧（読み取り専用）。gzip は自前の inflate | `src/neo/tarlist.rs` |
 | **ext2 / ext3 / ext4 イメージ** | `.img` `.ext2` `.ext3` `.ext4` `.raw` `.dd`。ブロックマップ・エクステント・64bit・スパースに対応。**MBR / GPT つきのディスクイメージ**は `part1/` のように分けて表示。必要な所だけ読む（数 GB でも開ける）。本文の検索も可。一覧のファイルをダブルクリック（右クリックの「NeoNote で開く」）で、一時フォルダへ読み取り専用で取り出して開く（64 MiB まで。終了時に削除）。**読み取り専用・依存クレートなし**。ジャーナルの再生・暗号化・inline_data・meta_bg は読まない | `src/neo/extfs.rs` |
 
@@ -148,7 +149,9 @@ Keywords: auto save, restore session, unsaved changes recovery, file history, ex
 
 | 機能 | 内容 | 場所 |
 | --- | --- | --- |
-| 自動保存・外部変更の検知 | Enable Auto Save。外部で変わったファイルを検知 | `src/app.rs` |
+| 自動保存・外部変更の検知 | Enable Auto Save。ほかのソフトで書き換わったファイルは、ウィンドウへ戻った時に読み直す（カーソルの位置と表示の形式はそのまま）。編集中の物は読み直さずに知らせ、保存の前に確かめる | `src/app.rs` |
+| 保存前の控え | 最初に上書きする前の中身を、設定フォルダに 1 つ残す（64 MiB まで）。Save の Backup で開き、そのまま `Ctrl+S` を押すとその中身へ戻す。戻す前の中身が新しい控えになる | `src/neo/backup.rs` |
+| 異常終了の記録 | 版・原因・直前の操作を設定フォルダの `crash.txt` に書き、次の起動でタブに出す（送信はしない） | `src/crashlog.rs` |
 | 続きから | 引数なしの起動で前回のタブを開き直す。未保存の変更は控え（設定フォルダの `unsaved/`）から戻す | `src/neo/unsaved.rs` |
 | **表示位置の記憶** | 閉じて開き直すと前の位置から。(サイズ, 更新時刻) が一致したときだけ復元、最大 60 件 | `src/neo/viewstate.rs` |
 | ファイル履歴・最近使った | View / Restore From History、Open Recent | `src/neo/pathlog.rs`, `src/neo/recent.rs` |
@@ -171,6 +174,7 @@ Keywords: Windows jump list, taskbar right-click, recent files, command line, dr
 | 機能 | 内容 | 場所 |
 | --- | --- | --- |
 | ジャンプリスト | タスクバーのアイコンを右クリックして最近のファイルを開く（COM を直接呼ぶ。Windows での動作は未確認） | `src/jumplist.rs` |
+| 関連付け | 「開く」の一覧の「関連付け」で、NeoNote で開く種類の一覧を設定ファイルに出す。要らない種類を消して保存すると、残りをまとめて登録する。ほかに開けるソフトの無い種類は、そのまま NeoNote で開くようになる。ほかのソフトがある種類は Windows の決まりで自動では変えられないので、続けて開く「既定のアプリ」の画面で選ぶ。`assoc` の行を全部消してもう一度押すと、はじめの一覧に戻る。後から消した種類は、保存すると登録も消える。種類（文字・データ・Minecraft・圧縮・画像・音声・動画など約 90 種）ごとに色を分け、拡張子を書いたアイコンが付く（小さく出る所では頭文字だけ）。アイコンはその場で作るので、一覧に無い種類も、そのファイルを開いて「関連付け」を押すと加わる。登録は自分のユーザーの分だけ。exe を移したら、もう一度押す | `src/neo/assoc.rs`, `src/neo/typeicon.rs`, `src/ui/typeicon.rs` |
 | コマンドライン | `neonote [--log-level LEVEL] [--] [パス...]`。全てタブで開く | `src/main.rs` |
 | ドロップ・ショートカット | ウィンドウへドロップで開く、デスクトップへのショートカット、パスのコピー、Run In CMD | `src/neo/dropped.rs`, `src/app.rs` |
 | Run の結果のタブ | 選択を実行した結果をタブに出す。そのタブの最後の行で Enter を押すと、続けてコマンドを実行する（`cd` はタブごとに覚える） | `src/neo/term.rs`, `src/app.rs` |

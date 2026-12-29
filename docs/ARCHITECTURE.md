@@ -23,6 +23,9 @@
 ## 主な仕組み
 
 - **表示の切り替え**（`neo/viewmode.rs`）: ファイルの種類ごとに Text・HEX・Preview から選べる。Preview は Markdown・HTML・CSV・表計算・文書・PDF・画像・音声・NBT など。
+- **画像の表示**（`ui/imageview.rs`・`neo/resample.rs`）: 表示域に合わせて実際の画素の数で作り直し、等倍で描く。縮める時とドット絵を広げる時は面積の平均、ほかは Catmull-Rom。
+- **関連付けのアイコン**（`neo/assoc.rs`・`neo/typeicon.rs`・`ui/typeicon.rs`）: 紙の絵（`assets/filetypes/`）に種類ごとの色の枠と拡張子の文字を重ね、設定フォルダの `filetypes/<拡張子>.ico` に作る。レジストリは自分のユーザーの分だけに、開くソフトの候補として書く（既定のソフトは変えない）。
+- **異常終了の記録**（`crashlog.rs`・`log.rs`）: Rust の panic と、Windows では捕まえられなかった例外も記録する。直前の操作は `log.rs` が 40 行だけ覚えている。
 - **一覧で開く物**（`neo/archive.rs`）: フォルダ・zip・tar を階層の木と面積図で見る。中を読み取り専用で見る形式（ext・ISO・サムネイルのキャッシュ・アイコン・SQLite・実行ファイルの資源・cab）は `ImageKind` に 1 つ足し、「一覧・1 つ読む・取り出す・全部をたどる」の 4 つの関数を書けば、一覧・検索・小窓・面積図のプレビューがそのまま使える。
 - **面積図**（`ui/treemap.rs`・`ui/mapview.rs`・`ui/sidepanel.rs`）: 大きさに比例した四角（squarified）。拡大・移動・小さな項目の畳み込み・立体の陰影・3D・拡大した時の中身のプレビュー。
 - **乗せて確かめる小窓**（`neo/peek.rs`・`ui/peekwin.rs`）: 色・文字の参照・UNIX 時刻・日時・進数・Minecraft の色コード・画像のパスなど。

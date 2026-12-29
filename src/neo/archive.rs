@@ -477,6 +477,11 @@ pub fn image_extract(p: &Path, kind: ImageKind, path: &str) -> Result<PathBuf, S
     }
 }
 
+/// zip の中のファイルを一時フォルダへ取り出す（開くため。読み取り専用で、zip には書き戻さない）。
+pub fn zip_extract(p: &Path, path: &str) -> Result<PathBuf, String> {
+    extfs::write_temp(p, path, &read_entry_file(p, path, extfs::EXTRACT_MAX as usize)?)
+}
+
 /// 名前の変更（`Rename (text)`）ができる対象か。フォルダと zip だけ（tar 系は一覧を見るだけ）。
 pub fn can_rename(p: &Path) -> bool {
     p.is_dir() || is_zip_path(p)
@@ -984,66 +989,109 @@ fn content_has(data: &[u8], needle: &str) -> bool {
     }
 }
 
-/// フォルダ・zip の中のファイルのうち、本文に `needle` を含む物のパスを返す（`Entry::path` と同じ形）。
-/// フォルダ・zip・ext2/3/4 のイメージ（tar 系は目録しか読めないので探さない）。大きさが `CONTENT_MAX_FILE` を超える物・バイナリは飛ばす。
+/// フォルダ・zip の中のファイルのうち、本文に `needle` を含む物のパスを返す（`Entry::path` と同じ形、一覧の順）。
 /// `cancel` が true を返したら、そこで打ち切る（打ち直されたとき）。
-pub fn search_contents<L: Listing + ?Sized>(root: &Path, entries: &L, needle: &str, cancel: &dyn Fn() -> bool) -> Vec<String> {
+pub fn search_contents<L: Listing + ?Sized>(root: &Path, entries: &L, needle: &str, cancel: &(dyn Fn() -> bool + Sync)) -> Vec<String> {
     let needle = needle.trim();
-    let mut hits = Vec::new();
     if needle.is_empty() {
-        return hits;
+        return Vec::new();
     }
+    scan_files(root, entries, cancel, &|path, data| content_has(data, needle).then(|| path.to_string()))
+}
+
+/// `search_contents` と同じ範囲から、一致した行を一覧の順に集める。(行, `linehits::MAX_HITS` で打ち切ったか)。
+pub fn search_lines<L: Listing + ?Sized>(root: &Path, entries: &L, needle: &str, cancel: &(dyn Fn() -> bool + Sync)) -> (Vec<super::linehits::Hit>, bool) {
+    use super::linehits::{of_text, MAX_HITS};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return (Vec::new(), false);
+    }
+    let found = AtomicUsize::new(0);
+    let stop = || cancel() || found.load(Ordering::Relaxed) > MAX_HITS;
+    let mut hits: Vec<_> = scan_files(root, entries, &stop, &|path, data| {
+        let v = of_text(path, &text_of(data)?, needle, MAX_HITS + 1);
+        found.fetch_add(v.len(), Ordering::Relaxed);
+        (!v.is_empty()).then_some(v)
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let cut = hits.len() > MAX_HITS;
+    hits.truncate(MAX_HITS);
+    (hits, cut)
+}
+
+/// フォルダ・zip・ディスクイメージの中のファイルを読んで `test(道筋, 中身)` に渡し、Some の結果を一覧の順に集める。
+/// tar 系は目録しか読めないので探さない。大きさが `CONTENT_MAX_FILE` を超える物は飛ばす。フォルダは並列に読む。
+fn scan_files<L: Listing + ?Sized, T: Send>(root: &Path, entries: &L, cancel: &(dyn Fn() -> bool + Sync), test: &(dyn Fn(&str, &[u8]) -> Option<T> + Sync)) -> Vec<T> {
+    let mut hits = Vec::new();
+    let mut take = |name: &str, data: Vec<u8>| {
+        if cancel() {
+            return false;
+        }
+        hits.extend(test(name, &data));
+        true
+    };
     if root.is_dir() {
-        entries.visit(&mut |path, is_dir, size, _| {
-            if cancel() {
-                return false;
-            }
-            if !is_dir && size <= CONTENT_MAX_FILE as u64 {
-                if let Ok(data) = std::fs::read(root.join(path)) {
-                    if content_has(&data, needle) {
-                        hits.push(path.to_string());
-                    }
-                }
-            }
-            true
-        });
+        return scan_folder(root, entries, cancel, test);
     } else if is_zip_path(root) {
         let Ok(len) = std::fs::metadata(root).map(|m| m.len()) else { return hits };
         if len > MAX_ZIP {
             return hits;
         }
         let Ok(bytes) = std::fs::read(root) else { return hits };
-        let _ = each_zip_file(&bytes, CONTENT_MAX_FILE, |name, data| {
-            if cancel() {
-                return false;
-            }
-            if content_has(&data, needle) {
-                hits.push(name.to_string());
-            }
-            true
-        });
+        let _ = each_zip_file(&bytes, CONTENT_MAX_FILE, take);
     } else if let Some(k) = image_kind(root) {
-        let each = |f: &mut dyn FnMut(&str, Vec<u8>) -> bool| match k {
-            ImageKind::Ext => extfs::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Ntfs => super::ntfs::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Iso => isofs::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::ThumbCache => super::thumbcache::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Icon => super::iconfile::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Sqlite => super::sqlite::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Pe => super::pefile::each_file(root, CONTENT_MAX_FILE as u64, f),
-            ImageKind::Cab => super::cabfile::each_file(root, CONTENT_MAX_FILE as u64, f),
+        let max = CONTENT_MAX_FILE as u64;
+        let _ = match k {
+            ImageKind::Ext => extfs::each_file(root, max, &mut take),
+            ImageKind::Ntfs => super::ntfs::each_file(root, max, &mut take),
+            ImageKind::Iso => isofs::each_file(root, max, &mut take),
+            ImageKind::ThumbCache => super::thumbcache::each_file(root, max, &mut take),
+            ImageKind::Icon => super::iconfile::each_file(root, max, &mut take),
+            ImageKind::Sqlite => super::sqlite::each_file(root, max, &mut take),
+            ImageKind::Pe => super::pefile::each_file(root, max, &mut take),
+            ImageKind::Cab => super::cabfile::each_file(root, max, &mut take),
         };
-        let _ = each(&mut |name, data| {
-            if cancel() {
-                return false;
-            }
-            if content_has(&data, needle) {
-                hits.push(name.to_string());
-            }
-            true
-        });
     }
     hits
+}
+
+/// `scan_files` のフォルダ。一覧をたどりながら、最大 8 本のスレッドで読む（道筋は少しずつ渡し、何百万件でもためない）。
+fn scan_folder<L: Listing + ?Sized, T: Send>(root: &Path, entries: &L, cancel: &(dyn Fn() -> bool + Sync), test: &(dyn Fn(&str, &[u8]) -> Option<T> + Sync)) -> Vec<T> {
+    use std::sync::{mpsc::sync_channel, Mutex};
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let (tx, rx) = sync_channel::<(usize, String)>(workers * 32);
+    let rx = Mutex::new(rx);
+    let found: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((i, path)) = next else { break };
+                if cancel() {
+                    continue; // 残りは読まずに受け取るだけ（送る側を待たせない）
+                }
+                let Ok(data) = std::fs::read(root.join(&path)) else { continue };
+                if let Some(t) = test(&path, &data) {
+                    found.lock().unwrap_or_else(|e| e.into_inner()).push((i, t));
+                }
+            });
+        }
+        let mut i = 0;
+        entries.visit(&mut |path, is_dir, size, _| {
+            if !is_dir && size <= CONTENT_MAX_FILE as u64 {
+                i += 1;
+                return !cancel() && tx.send((i, path.to_string())).is_ok();
+            }
+            !cancel()
+        });
+        drop(tx); // 受け取る側が終わる
+    });
+    let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    found.sort_unstable_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, t)| t).collect()
 }
 
 // ------------------------------------------------------------------ 名前の検査と、編集用の文字
@@ -2319,6 +2367,32 @@ mod tests {
         assert_eq!(search_contents(&zp, &zents, "こんにちは", &never), vec!["three.txt".to_string()]);
         // 打ち切り
         assert!(search_contents(&dir, &ents, "beta", &|| true).is_empty());
+        // 一致した行
+        let (lines, cut) = search_lines(&dir, &ents, "beta", &never);
+        assert_eq!(lines.iter().map(|h| (h.path.as_str(), h.line, h.col)).collect::<Vec<_>>(), [("sub/f.txt", 1, 7)]);
+        assert!(!cut);
+        assert_eq!(search_lines(&zp, &zents, "world", &never).0[0].path, "a/one.txt");
+        // zip の中のファイルを取り出す
+        let out = zip_extract(&zp, "a/one.txt").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"Hello World");
+        assert!(std::fs::metadata(&out).unwrap().permissions().readonly());
+        assert!(zip_extract(&zp, "nope.txt").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_search_keeps_the_list_order_and_stops_at_the_limit() {
+        let dir = tmpdir("order");
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f{i:03}.txt")), "hit\n".repeat(20)).unwrap();
+        }
+        let ents = list_dir(&dir).unwrap();
+        let got = search_contents(&dir, &ents, "hit", &|| false);
+        assert_eq!(got.len(), 300);
+        assert!(got.windows(2).all(|w| w[0] < w[1]));
+        let (lines, cut) = search_lines(&dir, &ents, "hit", &|| false);
+        assert!(cut);
+        assert_eq!(lines.len(), super::super::linehits::MAX_HITS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

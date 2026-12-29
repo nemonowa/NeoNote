@@ -579,6 +579,10 @@ pub fn write_temp(image: &Path, path: &str, data: &[u8]) -> Result<std::path::Pa
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     if out.exists() {
+        // もう取り出してある（書き直すと、開いているタブが外で変わったと見なして読み直す）
+        if std::fs::read(&out).is_ok_and(|b| b == data) {
+            return Ok(out);
+        }
         make_writable(&out);
     }
     std::fs::write(&out, data).map_err(|e| format!("{}\n{e}", out.display()))?;

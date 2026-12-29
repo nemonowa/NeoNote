@@ -16,7 +16,7 @@ fn sized(w: usize, h: usize) -> bool {
     w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w * h <= MAX_PIXELS
 }
 
-/// RGBA を PNG にする（Preview で見せるため。圧縮は控えめ）。
+/// RGBA を PNG にする（圧縮は控えめ）。
 pub fn to_png(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * 4 + 1) * h);
     for y in 0..h {
@@ -39,11 +39,6 @@ pub fn to_png(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     chunk(b"IDAT", &super::deflate::zlib(&raw));
     chunk(b"IEND", &[]);
     out
-}
-
-/// 拡張子でここが読む形式か（Preview で PNG に直して見せる物）。
-pub fn is_decodable_path(p: &std::path::Path) -> bool {
-    p.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| matches!(e.as_str(), "webp" | "tif" | "tiff" | "tga" | "dds" | "psd"))
 }
 
 /// 先頭のバイト列から、ここで読める形式か（拡張子の名前）を判定する。tga は印が無いので拡張子で判定する。
